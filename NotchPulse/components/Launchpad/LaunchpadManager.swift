@@ -4,13 +4,14 @@ import Defaults
 import Foundation
 import SwiftUI
 
-/// Thread-safe application icon cache backed by NSCache for 120Hz scrolling.
+/// Thread-safe application icon cache backed by cost-bounded NSCache for 120Hz scrolling with low RAM footprint.
 final class LaunchpadIconCache: @unchecked Sendable {
     static let shared = LaunchpadIconCache()
 
     private let cache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
-        c.countLimit = 400
+        c.countLimit = 180
+        c.totalCostLimit = 24 * 1024 * 1024 // 24 MB cap (~147 KB per 192x192 2x Retina icon)
         return c
     }()
 
@@ -18,16 +19,21 @@ final class LaunchpadIconCache: @unchecked Sendable {
         cache.object(forKey: bundlePath as NSString)
     }
 
+    func clearCache() {
+        cache.removeAllObjects()
+    }
+
     func loadIcon(for bundlePath: String) -> NSImage {
         if let existing = cache.object(forKey: bundlePath as NSString) {
             return existing
         }
         let rawIcon = NSWorkspace.shared.icon(forFile: bundlePath)
-        // Downsample multi-rep .icns to a crisp 2x Retina 320x320px bitmap so large external monitors stay sharp without decoding 1024px reps
-        let pixelDim = 320
-        let pointDim: CGFloat = 160
+        // Downsample multi-rep .icns to a crisp 2x Retina 192x192px bitmap (~147 KB vs 416 KB at 320px — saves 65% RAM)
+        let pixelDim = 192
+        let pointDim: CGFloat = 96
         let rasterized = Self.rasterizeIcon(rawIcon, pixelDimension: pixelDim, pointSize: NSSize(width: pointDim, height: pointDim))
-        cache.setObject(rasterized, forKey: bundlePath as NSString)
+        let cost = pixelDim * pixelDim * 4
+        cache.setObject(rasterized, forKey: bundlePath as NSString, cost: cost)
         return rasterized
     }
 
@@ -101,10 +107,19 @@ final class LaunchpadIconCache: @unchecked Sendable {
 final class LaunchpadManager: ObservableObject {
     static let shared = LaunchpadManager()
 
+    static let folderItemsPerPage = 9
+
     @Published private(set) var pages: [LaunchpadPage] = []
     @Published private(set) var isScanning: Bool = false
     @Published var currentPageIndex: Int = 0
-    @Published var activeFolderId: UUID? = nil
+    @Published var activeFolderId: UUID? = nil {
+        didSet {
+            if activeFolderId != oldValue {
+                activeFolderPageIndex = 0
+            }
+        }
+    }
+    @Published var activeFolderPageIndex: Int = 0
     @Published var searchQuery: String = ""
     @Published var isEditingMode: Bool = false
 
@@ -175,6 +190,52 @@ final class LaunchpadManager: ObservableObject {
         return nil
     }
 
+    func activeFolderPageCount() -> Int {
+        guard let folder = activeFolder else { return 0 }
+        return max(1, Int(ceil(Double(folder.items.count) / Double(Self.folderItemsPerPage))))
+    }
+
+    func clampActiveFolderPageIndex() {
+        let count = activeFolderPageCount()
+        if count <= 0 {
+            activeFolderPageIndex = 0
+        } else if activeFolderPageIndex >= count {
+            activeFolderPageIndex = count - 1
+        } else if activeFolderPageIndex < 0 {
+            activeFolderPageIndex = 0
+        }
+    }
+
+    func stepActiveFolderPage(by delta: Int) {
+        let count = activeFolderPageCount()
+        guard count > 1 else { return }
+        let target = max(0, min(activeFolderPageIndex + delta, count - 1))
+        guard target != activeFolderPageIndex else { return }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            activeFolderPageIndex = target
+        } else {
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                activeFolderPageIndex = target
+            }
+        }
+    }
+
+    /// Prewarms only the icons visible on the current Launchpad page (instead of all installed apps) to keep RAM minimal.
+    func prewarmCurrentPageIcons() {
+        guard !pages.isEmpty else { return }
+        let safePageIndex = max(0, min(currentPageIndex, pages.count - 1))
+        var paths: [String] = []
+        for node in pages[safePageIndex].nodes {
+            switch node {
+            case .app(let app):
+                paths.append(app.bundlePath)
+            case .folder(let folder):
+                paths.append(contentsOf: folder.items.prefix(Self.folderItemsPerPage).map(\.bundlePath))
+            }
+        }
+        LaunchpadIconCache.shared.prewarm(paths: paths)
+    }
+
     private init() {}
 
     // MARK: - Loading & Discovery
@@ -186,7 +247,6 @@ final class LaunchpadManager: ObservableObject {
                 pages = snapshot.pages
                 reflowOverflowIfNeeded(saveAfter: false)
                 clampCurrentPageIndex()
-                LaunchpadIconCache.shared.prewarm(paths: allApplications.map(\.bundlePath))
             }
         }
 
@@ -217,7 +277,9 @@ final class LaunchpadManager: ObservableObject {
             self.lastDirectorySnapshotStamp = currentStamp
             self.applyDiscoveredApps(discovered)
             self.isScanning = false
-            LaunchpadIconCache.shared.prewarm(paths: discovered.map(\.bundlePath))
+            if LaunchpadWindowController.shared.isPresented {
+                self.prewarmCurrentPageIcons()
+            }
         }
     }
 

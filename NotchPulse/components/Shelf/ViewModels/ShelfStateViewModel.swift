@@ -72,11 +72,16 @@ final class ShelfStateViewModel: ObservableObject {
     }
 
 
-    func load(_ providers: [NSItemProvider]) {
-        guard !providers.isEmpty else { return }
+    func load(_ providers: [NSItemProvider], prefetchedFileURLs: [URL] = []) {
+        guard !providers.isEmpty || !prefetchedFileURLs.isEmpty else { return }
         isLoading = true
         Task { [weak self] in
-            let dropped = await ShelfDropService.items(from: providers)
+            let dropped: [ShelfItem]
+            if !prefetchedFileURLs.isEmpty {
+                dropped = await ShelfDropService.items(fromFileURLs: prefetchedFileURLs)
+            } else {
+                dropped = await ShelfDropService.items(from: providers)
+            }
             await MainActor.run {
                 self?.add(dropped)
                 self?.isLoading = false

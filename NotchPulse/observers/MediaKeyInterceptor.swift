@@ -115,7 +115,7 @@ final class MediaKeyInterceptor {
             options: isPassiveListenOnly ? .listenOnly : .defaultTap,
             eventsOfInterest: mask,
             callback: { _, type, cgEvent, userInfo in
-                guard let userInfo else { return Unmanaged.passRetained(cgEvent) }
+                guard let userInfo else { return Unmanaged.passUnretained(cgEvent) }
                 let interceptor = Unmanaged<MediaKeyInterceptor>.fromOpaque(userInfo).takeUnretainedValue()
                 
                 // macOS automatically disables event taps when system load spikes or an event takes slightly longer.
@@ -135,7 +135,7 @@ final class MediaKeyInterceptor {
                             return nil
                         }
                     }
-                    return Unmanaged.passRetained(cgEvent)
+                    return Unmanaged.passUnretained(cgEvent)
                 }
                 
                 return interceptor.handleEvent(cgEvent)
@@ -170,12 +170,12 @@ final class MediaKeyInterceptor {
     private func handleEvent(_ cgEvent: CGEvent) -> Unmanaged<CGEvent>? {
         // Ensure the CGEvent has a valid type before converting to NSEvent
         guard cgEvent.type != .null else {
-            return Unmanaged.passRetained(cgEvent)
+            return Unmanaged.passUnretained(cgEvent)
         }
         guard let nsEvent = NSEvent(cgEvent: cgEvent),
               nsEvent.type == .systemDefined,
               nsEvent.subtype.rawValue == 8 else {
-            return Unmanaged.passRetained(cgEvent)
+            return Unmanaged.passUnretained(cgEvent)
         }
         
         let data1 = nsEvent.data1
@@ -185,7 +185,7 @@ final class MediaKeyInterceptor {
         
         // Match against media keys handled by NotchPulse
         guard let keyType = NXKeyType(rawValue: keyCode) else {
-            return Unmanaged.passRetained(cgEvent)
+            return Unmanaged.passUnretained(cgEvent)
         }
 
         // Never swallow or override Touch Bar / Control Strip / synthetic events,
@@ -195,7 +195,7 @@ final class MediaKeyInterceptor {
                 let command = nsEvent.modifierFlags.contains(.command)
                 showPassiveHUD(for: keyType, command: command)
             }
-            return Unmanaged.passRetained(cgEvent)
+            return Unmanaged.passUnretained(cgEvent)
         }
         
         // 0xA = key down, 0xB = key up.

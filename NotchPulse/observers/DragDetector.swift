@@ -29,6 +29,11 @@ final class DragDetector {
     private var cachedHasAutoOpenContent: Bool = false
     private var cachedRegion: CGRect = .zero
     private var lastRegionFetchTime: TimeInterval = 0
+    /// Lightweight watchdog active ONLY while a drag session is in progress.
+    /// macOS CoreDrag (e.g. Dock Downloads stack or inter-app drags) frequently consumes
+    /// `leftMouseUp` before global monitors see it; polling `pressedMouseButtons == 0`
+    /// guarantees `finishDrag()` ALWAYS fires when the user releases the mouse.
+    private var activeDragWatchdog: Timer?
 
     private let regionProvider: () -> CGRect
     private let dragPasteboard = NSPasteboard(name: .drag)
@@ -184,6 +189,7 @@ final class DragDetector {
         if !isContentDragging {
             guard hasCurrentPayload else { return }
             isContentDragging = true
+            startActiveDragWatchdog()
         }
 
         if !hasEnteredNotchRegion && !isNearNotch { return }
@@ -210,7 +216,38 @@ final class DragDetector {
         }
     }
 
+    private func startActiveDragWatchdog() {
+        stopActiveDragWatchdog()
+        let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            guard self.isContentDragging || self.hasEnteredNotchRegion else {
+                self.stopActiveDragWatchdog()
+                return
+            }
+            if NSEvent.pressedMouseButtons == 0 {
+                self.finishDrag()
+            } else if self.hasEnteredNotchRegion {
+                // Also track exits even if CoreDrag throttles mouseDragged notifications
+                let mouseLocation = NSEvent.mouseLocation
+                let region = self.getActiveRegion()
+                if !region.isEmpty && !region.contains(mouseLocation) {
+                    self.hasEnteredNotchRegion = false
+                    self.cachedRegion = .zero
+                    self.onDragExitsNotchRegion?()
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        activeDragWatchdog = timer
+    }
+
+    private func stopActiveDragWatchdog() {
+        activeDragWatchdog?.invalidate()
+        activeDragWatchdog = nil
+    }
+
     private func finishDrag() {
+        stopActiveDragWatchdog()
         let wasRelevantDrag = hasEverEnteredNotchRegion
         let wasInRegion = hasEnteredNotchRegion
         lastKnownIdleCount = dragPasteboard.changeCount
@@ -231,6 +268,7 @@ final class DragDetector {
     }
 
     func stopMonitoring() {
+        stopActiveDragWatchdog()
         [mouseDownMonitor, mouseDraggedMonitor, mouseUpMonitor, localMouseDownMonitor, localMouseDraggedMonitor, localMouseUpMonitor].forEach { monitor in
             if let monitor = monitor {
                 NSEvent.removeMonitor(monitor)

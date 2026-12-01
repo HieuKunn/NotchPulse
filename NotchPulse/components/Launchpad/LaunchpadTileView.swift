@@ -52,6 +52,7 @@ struct LaunchpadTileView: View {
     var sourceFolderId: UUID? = nil
     var excludedFolderAppId: String? = nil
     var allowsEditing: Bool = true
+    var slotWidth: CGFloat? = nil
     var onOpenApp: (LaunchpadAppItem) -> Void
     var onOpenFolder: (LaunchpadFolderItem) -> Void
     var onRequestTrash: ((LaunchpadAppItem) -> Void)? = nil
@@ -160,8 +161,11 @@ struct LaunchpadTileView: View {
                 }
             }
 
+        let iconBoxSide = iconSize * (sourceFolderId != nil ? 1.06 : 1.14)
+        let resolvedSlotWidth = slotWidth ?? max(iconSize * 1.24, 96)
+
         ZStack(alignment: .topLeading) {
-            VStack(spacing: max(6, iconSize * 0.08)) {
+            VStack(spacing: max(5, iconSize * 0.07)) {
                 ZStack {
                     if isMergeTarget {
                         RoundedRectangle(cornerRadius: iconSize * 0.24, style: .continuous)
@@ -170,7 +174,7 @@ struct LaunchpadTileView: View {
                                 RoundedRectangle(cornerRadius: iconSize * 0.24, style: .continuous)
                                     .stroke(Color.effectiveAccent, lineWidth: 2)
                             )
-                            .frame(width: iconSize * 1.18, height: iconSize * 1.18)
+                            .frame(width: iconBoxSide, height: iconBoxSide)
                             .transition(.scale(scale: 0.92).combined(with: .opacity))
                     }
 
@@ -181,17 +185,17 @@ struct LaunchpadTileView: View {
                         .animation(.spring(response: 0.22, dampingFraction: 0.8), value: isMergeTarget)
                         .animation(.easeOut(duration: 0.1), value: isPressingScale)
                 }
-                .frame(width: iconSize * 1.18, height: iconSize * 1.18)
+                .frame(width: iconBoxSide, height: iconBoxSide)
 
                 if showLabel {
                     Text(node.displayName)
                         .font(.system(size: labelFontSize, weight: .regular))
-                        .foregroundStyle(sourceFolderId != nil ? AnyShapeStyle(.primary) : AnyShapeStyle(Color.white))
-                        .shadow(color: sourceFolderId != nil ? .clear : Color.black.opacity(0.55), radius: 2.5, y: 1)
+                        .foregroundStyle(Color.white)
+                        .shadow(color: Color.black.opacity(0.55), radius: 2.5, y: 1)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
                         .background(
                             Group {
                                 if isKeyboardHighlighted {
@@ -202,9 +206,9 @@ struct LaunchpadTileView: View {
                         )
                 }
             }
-            .frame(width: max(iconSize * 1.24, 96))
-            .padding(.vertical, 4)
-            .padding(.horizontal, 4)
+            .frame(width: resolvedSlotWidth)
+            .padding(.vertical, sourceFolderId != nil ? 2 : 4)
+            .padding(.horizontal, 2)
             .contentShape(Rectangle())
             .onHover { hovering in
                 isHovering = hovering
@@ -226,7 +230,7 @@ struct LaunchpadTileView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .offset(x: max(4, (max(iconSize * 1.24, 96) - iconSize * 0.86) / 2 - 10), y: -2)
+                .offset(x: max(4, (resolvedSlotWidth - iconSize * 0.86) / 2 - 10), y: -2)
                 .accessibilityLabel(loc("Move to Trash"))
             }
         }
@@ -375,6 +379,7 @@ struct LaunchpadFolderThumbnailView: View {
                     RoundedRectangle(cornerRadius: size * 0.215, style: .continuous)
                         .stroke(Color(nsColor: .separatorColor), lineWidth: 0.75)
                 )
+                .environment(\.colorScheme, .dark)
 
             LazyVGrid(
                 columns: Array(repeating: GridItem(.fixed(cellSize), spacing: spacing), count: 3),

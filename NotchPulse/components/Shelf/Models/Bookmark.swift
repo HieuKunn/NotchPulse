@@ -9,28 +9,30 @@ struct Bookmark: Sendable, Equatable, Codable {
     }
 
     init(url: URL) throws {
-        guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else {
-            throw NSError(domain: "Bookmark", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not a valid file URL or file does not exist at \(url.path)"])
+        // Resolve file-reference URLs (e.g. file:///.file/id=... emitted by multi-file Finder drags) into real paths
+        let resolvedURL = (url as NSURL).filePathURL ?? url.standardizedFileURL
+        guard resolvedURL.isFileURL, FileManager.default.fileExists(atPath: resolvedURL.path) else {
+            throw NSError(domain: "Bookmark", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not a valid file URL or file does not exist at \(resolvedURL.path)"])
         }
         do {
-            let bookmark = try url.bookmarkData(
+            let bookmark = try resolvedURL.bookmarkData(
                 options: .withSecurityScope,
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil
             )
-            NSLog("✅ Successfully created bookmark for \(url.path)")
+            NSLog("✅ Successfully created bookmark for \(resolvedURL.path)")
             self.data = bookmark
         } catch {
             do {
-                let bookmark = try url.bookmarkData(
+                let bookmark = try resolvedURL.bookmarkData(
                     options: [],
                     includingResourceValuesForKeys: nil,
                     relativeTo: nil
                 )
-                NSLog("✅ Successfully created non-security-scoped bookmark fallback for \(url.path)")
+                NSLog("✅ Successfully created non-security-scoped bookmark fallback for \(resolvedURL.path)")
                 self.data = bookmark
             } catch {
-                NSLog("❌ Failed to create bookmark for \(url.path): \(error.localizedDescription)")
+                NSLog("❌ Failed to create bookmark for \(resolvedURL.path): \(error.localizedDescription)")
                 throw error
             }
         }

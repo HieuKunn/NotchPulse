@@ -1,54 +1,75 @@
 @preconcurrency import AppKit
 import CoreImage
 import Defaults
+import ImageIO
 import SwiftUI
 
 /// Caches downsampled, Gaussian-blurred desktop wallpaper images per screen URL
-/// so classic Launchpad backdrop opens instantaneously without main-thread hitches.
+/// using ImageIO subsampling (no full-resolution TIFF decompression) and an ephemeral CIContext.
 final class LaunchpadBlurredWallpaperCache: @unchecked Sendable {
     static let shared = LaunchpadBlurredWallpaperCache()
 
     private let cache = NSCache<NSURL, NSImage>()
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private init() {
-        cache.countLimit = 4
+        cache.countLimit = 2
+        cache.totalCostLimit = 10 * 1024 * 1024
     }
 
     func cachedImage(for url: URL) -> NSImage? {
         cache.object(forKey: url as NSURL)
     }
 
+    func clearCache() {
+        cache.removeAllObjects()
+    }
+
     func loadBlurredWallpaper(from url: URL) -> NSImage? {
         if let existing = cache.object(forKey: url as NSURL) {
             return existing
         }
-        guard let sourceImage = NSImage(contentsOf: url),
-              let tiffData = sourceImage.tiffRepresentation,
-              let ciInput = CIImage(data: tiffData) else {
+
+        // Downsample directly during decode via ImageIO so 5K/6K wallpapers never inflate to 60-100 MB raw TIFF in RAM
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false
+        ]
+        guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
             return nil
         }
 
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1280,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCache: false
+        ]
+        guard let downsampledCG = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, thumbOptions as CFDictionary) else {
+            return nil
+        }
+
+        let ciInput = CIImage(cgImage: downsampledCG)
         let extent = ciInput.extent
         guard extent.width > 0, extent.height > 0 else { return nil }
 
-        // Keep high-res clarity (1440px) with a gentle classic macOS depth blur so real wallpaper details stay crisp
-        let maxDim: CGFloat = 1440
-        let scale = min(1.0, maxDim / max(extent.width, extent.height))
-        let scaled = ciInput.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let clamped = scaled.clampedToExtent()
+        let clamped = ciInput.clampedToExtent()
 
         guard let blur = CIFilter(name: "CIGaussianBlur") else { return nil }
         blur.setValue(clamped, forKey: kCIInputImageKey)
         blur.setValue(11.0, forKey: kCIInputRadiusKey)
 
-        guard let blurred = blur.outputImage?.cropped(to: scaled.extent),
-              let cgResult = ciContext.createCGImage(blurred, from: scaled.extent) else {
+        // Use an ephemeral CIContext with intermediate caching disabled so GPU/CoreImage working buffers are reclaimed immediately
+        let ciContext = CIContext(options: [
+            .useSoftwareRenderer: false,
+            .cacheIntermediates: false
+        ])
+        guard let blurred = blur.outputImage?.cropped(to: extent),
+              let cgResult = ciContext.createCGImage(blurred, from: extent) else {
             return nil
         }
 
-        let finalImage = NSImage(cgImage: cgResult, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
-        cache.setObject(finalImage, forKey: url as NSURL)
+        let finalImage = NSImage(cgImage: cgResult, size: NSSize(width: extent.width, height: extent.height))
+        let cost = cgResult.bytesPerRow * cgResult.height
+        cache.setObject(finalImage, forKey: url as NSURL, cost: cost)
         return finalImage
     }
 }
@@ -384,6 +405,7 @@ struct LaunchpadRootView: View {
                         folder: activeFolder,
                         iconSize: metrics.fittedIconSize,
                         showLabels: showLabels,
+                        canvasSize: size,
                         onOpenApp: { manager.launchApp($0) },
                         onRequestTrash: { appPendingTrash = $0 },
                         onDismiss: {
@@ -392,7 +414,8 @@ struct LaunchpadRootView: View {
                             }
                         },
                         manager: manager,
-                        dragCoordinator: dragCoordinator
+                        dragCoordinator: dragCoordinator,
+                        windowController: windowController
                     )
                     .opacity(dragCoordinator.isFolderHiddenForExtraction ? 0 : 1)
                     .allowsHitTesting(!dragCoordinator.isFolderHiddenForExtraction)
@@ -710,7 +733,8 @@ struct LaunchpadRootView: View {
                     }
                 } label: {
                     Circle()
-                        .fill(index == manager.currentPageIndex ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
+                        .fill(index == manager.currentPageIndex ? Color.white : Color.white.opacity(0.35))
+                        .shadow(color: Color.black.opacity(0.35), radius: 2, y: 1)
                         .frame(width: 8, height: 8)
                         .padding(3)
                         .contentShape(Rectangle())

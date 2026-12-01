@@ -23,6 +23,7 @@ final class LaunchpadWindowController: NSObject, ObservableObject {
     static let shared = LaunchpadWindowController()
 
     let swipeState = LaunchpadSwipeState()
+    let folderSwipeState = LaunchpadSwipeState()
 
     @Published private(set) var isPresented: Bool = false
     @Published private(set) var currentScreenWallpaperURL: URL?
@@ -31,6 +32,7 @@ final class LaunchpadWindowController: NSObject, ObservableObject {
 
     private var panel: LaunchpadPanel?
     private var hasInstalledContent = false
+    private var idleReleaseTask: Task<Void, Never>?
     private weak var previousFrontmostApp: NSRunningApplication?
     private var defaultsCancellable: AnyCancellable?
     private var presentationGeneration: Int = 0
@@ -83,6 +85,9 @@ final class LaunchpadWindowController: NSObject, ObservableObject {
             .sink { [weak self] _ in
                 self?.configureHotCornerMonitor()
                 self?.configureSystemLaunchpadInterceptor()
+                if !Defaults[.enableLaunchpad] {
+                    self?.releaseIdlePanelResources()
+                }
             }
         replaceGestureCancellable = Defaults.publisher(.launchpadReplaceSystemGesture)
             .receive(on: DispatchQueue.main)
@@ -97,19 +102,32 @@ final class LaunchpadWindowController: NSObject, ObservableObject {
     func prewarmIfNeeded() {
         guard Defaults[.enableLaunchpad] else { return }
         LaunchpadManager.shared.prepareForPresentation()
-        if let screen = Self.screenUnderPointer() ?? NSScreen.main {
-            updateInsets(for: screen)
-            let wallpaperURL = NSWorkspace.shared.desktopImageURL(for: screen)
-            currentScreenWallpaperURL = wallpaperURL
-            if let wallpaperURL {
-                Task.detached(priority: .utility) {
-                    _ = LaunchpadBlurredWallpaperCache.shared.loadBlurredWallpaper(from: wallpaperURL)
-                }
-            }
-            if panel == nil {
-                _ = ensurePanel(for: screen)
-            }
+        // Do not eagerly create the fullscreen NSPanel or decode desktop wallpapers at startup;
+        // both are allocated on demand in `show()` and reclaimed after idle dismissal to keep background RAM low.
+    }
+
+    private func scheduleIdlePanelRelease() {
+        idleReleaseTask?.cancel()
+        idleReleaseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(60))
+            guard !Task.isCancelled, let self, !self.isPresented else { return }
+            self.releaseIdlePanelResources()
         }
+    }
+
+    private func releaseIdlePanelResources() {
+        idleReleaseTask?.cancel()
+        idleReleaseTask = nil
+        if let existingPanel = panel {
+            existingPanel.orderOut(nil)
+            existingPanel.contentView = nil
+            existingPanel.close()
+            panel = nil
+            hasInstalledContent = false
+        }
+        currentScreenWallpaperURL = nil
+        LaunchpadBlurredWallpaperCache.shared.clearCache()
+        LaunchpadIconCache.shared.clearCache()
     }
 
     func suppressEscape(for duration: TimeInterval) {
@@ -138,6 +156,9 @@ final class LaunchpadWindowController: NSObject, ObservableObject {
         guard Defaults[.enableLaunchpad] else { return }
         guard !NotchPulseLockMonitor.isScreenActuallyLocked() else { return }
 
+        idleReleaseTask?.cancel()
+        idleReleaseTask = nil
+
         if let active = NSWorkspace.shared.frontmostApplication,
            let bundleId = active.bundleIdentifier,
            bundleId != Bundle.main.bundleIdentifier,
@@ -151,6 +172,7 @@ final class LaunchpadWindowController: NSObject, ObservableObject {
         updateInsets(for: screen)
         currentScreenWallpaperURL = NSWorkspace.shared.desktopImageURL(for: screen)
         LaunchpadManager.shared.prepareForPresentation()
+        LaunchpadManager.shared.prewarmCurrentPageIcons()
 
         let panel = ensurePanel(for: screen)
         panel.setFrame(screen.frame, display: true)
@@ -196,6 +218,7 @@ final class LaunchpadWindowController: NSObject, ObservableObject {
         isPresented = false
         removeLocalMonitors()
         swipeState.offset = 0
+        folderSwipeState.offset = 0
         isTrackingHorizontalSwipe = false
         accumulatedSwipeX = 0
         accumulatedMagnification = 0
@@ -232,6 +255,7 @@ final class LaunchpadWindowController: NSObject, ObservableObject {
                !finalAppToRestore.isTerminated {
                 finalAppToRestore.activate()
             }
+            self.scheduleIdlePanelRelease()
             completion?()
         }
 
@@ -520,15 +544,23 @@ final class LaunchpadWindowController: NSObject, ObservableObject {
             }
         }
 
-        // Left / PageUp -> previous page
-        if (event.keyCode == 123 || event.keyCode == 116) && manager.activeFolderId == nil && manager.searchQuery.isEmpty && !isTextEditing {
-            stepPage(by: -1)
+        // Left / PageUp -> previous page (main grid or inside open folder)
+        if (event.keyCode == 123 || event.keyCode == 116) && manager.searchQuery.isEmpty && !isTextEditing {
+            if manager.activeFolderId != nil {
+                manager.stepActiveFolderPage(by: -1)
+            } else {
+                stepPage(by: -1)
+            }
             return true
         }
 
-        // Right / PageDown -> next page
-        if (event.keyCode == 124 || event.keyCode == 121) && manager.activeFolderId == nil && manager.searchQuery.isEmpty && !isTextEditing {
-            stepPage(by: 1)
+        // Right / PageDown -> next page (main grid or inside open folder)
+        if (event.keyCode == 124 || event.keyCode == 121) && manager.searchQuery.isEmpty && !isTextEditing {
+            if manager.activeFolderId != nil {
+                manager.stepActiveFolderPage(by: 1)
+            } else {
+                stepPage(by: 1)
+            }
             return true
         }
 
@@ -556,14 +588,22 @@ final class LaunchpadWindowController: NSObject, ObservableObject {
             isTrackingHorizontalSwipe = false
             accumulatedSwipeX = 0
             swipeState.offset = 0
+            folderSwipeState.offset = 0
             return true
         }
         let manager = LaunchpadManager.shared
-        guard manager.activeFolderId == nil, manager.searchQuery.isEmpty else {
+        guard manager.searchQuery.isEmpty else {
             return false
         }
-        guard manager.pages.count > 1 else {
-            return false
+        let isFolderOpen = manager.activeFolderId != nil
+        if isFolderOpen {
+            guard manager.activeFolderPageCount() > 1 else {
+                return false
+            }
+        } else {
+            guard manager.pages.count > 1 else {
+                return false
+            }
         }
 
         // Ignore post-lift momentum events so one flick moves cleanly by at most 1 page
@@ -581,7 +621,11 @@ final class LaunchpadWindowController: NSObject, ObservableObject {
                 isTrackingHorizontalSwipe = abs(dx) >= abs(dy)
                 accumulatedSwipeX = 0
                 if isTrackingHorizontalSwipe {
-                    swipeState.offset = 0
+                    if isFolderOpen {
+                        folderSwipeState.offset = 0
+                    } else {
+                        swipeState.offset = 0
+                    }
                 }
             case .changed:
                 if !isTrackingHorizontalSwipe && abs(dx) > abs(dy) && abs(dx) > 1.5 {
@@ -589,16 +633,28 @@ final class LaunchpadWindowController: NSObject, ObservableObject {
                 }
                 guard isTrackingHorizontalSwipe else { return false }
                 accumulatedSwipeX += dx * 1.15
-                applyHorizontalSwipe(rawDeltaX: accumulatedSwipeX)
+                if isFolderOpen {
+                    applyFolderHorizontalSwipe(rawDeltaX: accumulatedSwipeX)
+                } else {
+                    applyHorizontalSwipe(rawDeltaX: accumulatedSwipeX)
+                }
                 return true
             case .ended, .cancelled:
                 guard isTrackingHorizontalSwipe else { return false }
-                let pageWidth = panel?.frame.width ?? 1200
-                commitHorizontalSwipe(
-                    deltaX: accumulatedSwipeX,
-                    predictedDeltaX: accumulatedSwipeX,
-                    pageWidth: pageWidth
-                )
+                if isFolderOpen {
+                    commitFolderHorizontalSwipe(
+                        deltaX: accumulatedSwipeX,
+                        predictedDeltaX: accumulatedSwipeX,
+                        cardWidth: 520
+                    )
+                } else {
+                    let pageWidth = panel?.frame.width ?? 1200
+                    commitHorizontalSwipe(
+                        deltaX: accumulatedSwipeX,
+                        predictedDeltaX: accumulatedSwipeX,
+                        pageWidth: pageWidth
+                    )
+                }
                 isTrackingHorizontalSwipe = false
                 accumulatedSwipeX = 0
                 return true
@@ -615,10 +671,11 @@ final class LaunchpadWindowController: NSObject, ObservableObject {
         guard abs(primaryDelta) >= 2.0 else { return false }
 
         lastWheelStepTime = now
-        if primaryDelta < 0 {
-            stepPage(by: 1)
+        let stepDelta = primaryDelta < 0 ? 1 : -1
+        if isFolderOpen {
+            manager.stepActiveFolderPage(by: stepDelta)
         } else {
-            stepPage(by: -1)
+            stepPage(by: stepDelta)
         }
         return true
     }
@@ -672,6 +729,48 @@ final class LaunchpadWindowController: NSObject, ObservableObject {
             withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
                 manager.currentPageIndex = clamped
                 swipeState.offset = 0
+            }
+        }
+    }
+
+    func applyFolderHorizontalSwipe(rawDeltaX: CGFloat) {
+        guard !isLaunchpadDragActive, Date().timeIntervalSince(lastLaunchpadDragEndedAt) > 0.35 else {
+            folderSwipeState.offset = 0
+            return
+        }
+        let manager = LaunchpadManager.shared
+        let pageCount = manager.activeFolderPageCount()
+        let atLeadingEdge = manager.activeFolderPageIndex == 0 && rawDeltaX > 0
+        let atTrailingEdge = manager.activeFolderPageIndex >= pageCount - 1 && rawDeltaX < 0
+        folderSwipeState.offset = (atLeadingEdge || atTrailingEdge) ? rawDeltaX * 0.28 : rawDeltaX
+    }
+
+    func commitFolderHorizontalSwipe(deltaX: CGFloat, predictedDeltaX: CGFloat, cardWidth: CGFloat) {
+        guard !isLaunchpadDragActive, Date().timeIntervalSince(lastLaunchpadDragEndedAt) > 0.35 else {
+            folderSwipeState.offset = 0
+            return
+        }
+        let manager = LaunchpadManager.shared
+        let pageCount = manager.activeFolderPageCount()
+        let effectiveWidth = max(1, cardWidth)
+        let threshold = min(90, effectiveWidth * 0.14)
+        let velocityThreshold = effectiveWidth * 0.30
+
+        var targetPage = manager.activeFolderPageIndex
+        if deltaX < -threshold || predictedDeltaX < -velocityThreshold {
+            targetPage += 1
+        } else if deltaX > threshold || predictedDeltaX > velocityThreshold {
+            targetPage -= 1
+        }
+        let clamped = max(0, min(targetPage, max(0, pageCount - 1)))
+
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            manager.activeFolderPageIndex = clamped
+            folderSwipeState.offset = 0
+        } else {
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                manager.activeFolderPageIndex = clamped
+                folderSwipeState.offset = 0
             }
         }
     }

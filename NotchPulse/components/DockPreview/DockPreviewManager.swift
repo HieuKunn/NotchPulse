@@ -63,6 +63,18 @@ final class DockPreviewViewModel: ObservableObject {
     var onCloseWindow: ((DockWindowItem) -> Void)?
 }
 
+// MARK: - Cost-Bounded Thumbnail Cache Entry
+
+private final class CachedDockThumbnail: NSObject {
+    let image: NSImage
+    let date: Date
+
+    init(image: NSImage, date: Date) {
+        self.image = image
+        self.date = date
+    }
+}
+
 // MARK: - Dock Preview Manager
 
 @MainActor
@@ -83,7 +95,12 @@ final class DockPreviewManager: ObservableObject {
     private var hostingView: NSHostingView<DockPreviewView>?
     let viewModel = DockPreviewViewModel()
 
-    private var thumbnailCache: [CGWindowID: (image: NSImage, date: Date)] = [:]
+    private let thumbnailCache: NSCache<NSNumber, CachedDockThumbnail> = {
+        let cache = NSCache<NSNumber, CachedDockThumbnail>()
+        cache.countLimit = 25
+        cache.totalCostLimit = 12 * 1024 * 1024 // 12 MB RAM cap; auto-evicts under system memory pressure
+        return cache
+    }()
     private var isConfigured = false
 
     private var dockRevealTap: (tap: CFMachPort, source: CFRunLoopSource, context: Unmanaged<DockRevealContext>)?
@@ -141,6 +158,7 @@ final class DockPreviewManager: ObservableObject {
         edgeRecheckWork?.cancel()
         edgeRecheckWork = nil
         cachedDockBar = nil
+        thumbnailCache.removeAllObjects()
         dismissImmediately()
         isConfigured = false
     }
@@ -931,28 +949,11 @@ final class DockPreviewManager: ObservableObject {
 
                 var thumbImage: NSImage? = nil
                 if let scWin = scWin {
-                    if let cached = thumbnailCache[scWin.windowID], Date().timeIntervalSince(cached.date) < 600.0 {
+                    let cacheKey = NSNumber(value: scWin.windowID)
+                    if let cached = thumbnailCache.object(forKey: cacheKey), Date().timeIntervalSince(cached.date) < 600.0 {
                         // Use cached preview (even if currently minimized)
                         thumbImage = cached.image
-                    } else if !axItem.isMinimized {
-                        let aspect = max(0.2, min(3.0, scWin.frame.height / max(1.0, scWin.frame.width)))
-                        let targetHeight = max(80.0, targetWidth * aspect)
-
-                        let config = SCStreamConfiguration()
-                        config.width = Int(targetWidth * scale)
-                        config.height = Int(targetHeight * scale)
-                        config.showsCursor = false
-
-                        if let cgImage = try? await SCScreenshotManager.captureImage(
-                            contentFilter: SCContentFilter(desktopIndependentWindow: scWin),
-                            configuration: config
-                        ) {
-                            let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: targetWidth, height: targetHeight))
-                            thumbnailCache[scWin.windowID] = (nsImage, Date())
-                            thumbImage = nsImage
-                        }
                     } else {
-                        // Window is minimized: attempt capture once in case macOS still maintains its surface
                         let aspect = max(0.2, min(3.0, scWin.frame.height / max(1.0, scWin.frame.width)))
                         let targetHeight = max(80.0, targetWidth * aspect)
 
@@ -960,13 +961,16 @@ final class DockPreviewManager: ObservableObject {
                         config.width = Int(targetWidth * scale)
                         config.height = Int(targetHeight * scale)
                         config.showsCursor = false
+                        // Exclude bloated transparent window shadow margins so the native macOS window chrome & rounded corners render full-size and crisp
+                        config.ignoreShadowsSingleWindow = true
 
                         if let cgImage = try? await SCScreenshotManager.captureImage(
                             contentFilter: SCContentFilter(desktopIndependentWindow: scWin),
                             configuration: config
                         ) {
                             let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: targetWidth, height: targetHeight))
-                            thumbnailCache[scWin.windowID] = (nsImage, Date())
+                            let cost = cgImage.bytesPerRow * cgImage.height
+                            thumbnailCache.setObject(CachedDockThumbnail(image: nsImage, date: Date()), forKey: cacheKey, cost: cost)
                             thumbImage = nsImage
                         }
                     }
@@ -1067,7 +1071,34 @@ final class DockPreviewManager: ObservableObject {
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
 
             let hosting = NSHostingView(rootView: DockPreviewView(viewModel: viewModel))
-            panel.contentView = hosting
+            hosting.autoresizingMask = [.width, .height]
+
+            // Use 100% native macOS Liquid Glass (NSGlassEffectView on macOS 26+) or native Popover vibrancy
+            // so window corners, rim highlights, and shadows are rendered directly by WindowServer with zero custom borders.
+            if #available(macOS 26.0, *),
+               let glassClass = NSClassFromString("NSGlassEffectView") as? NSView.Type {
+                let glass = glassClass.init(frame: NSRect(x: 0, y: 0, width: 240, height: 180))
+                glass.setValue(0, forKey: "style")
+                glass.setValue(CGFloat(16), forKey: "cornerRadius")
+                if glass.responds(to: NSSelectorFromString("setEffectIsInteractive:")) {
+                    glass.setValue(false, forKey: "effectIsInteractive")
+                }
+                glass.setValue(hosting, forKey: "contentView")
+                panel.contentView = glass
+            } else {
+                let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 240, height: 180))
+                effect.material = .popover
+                effect.blendingMode = .behindWindow
+                effect.state = .active
+                effect.wantsLayer = true
+                effect.layer?.cornerRadius = 16
+                effect.layer?.cornerCurve = .continuous
+                effect.layer?.masksToBounds = true
+                hosting.frame = effect.bounds
+                effect.addSubview(hosting)
+                panel.contentView = effect
+            }
+
             self.previewPanel = panel
             self.hostingView = hosting
         }
@@ -1174,11 +1205,7 @@ final class DockPreviewManager: ObservableObject {
         guard let panel = previewPanel, isPanelVisible else { return }
         isPanelVisible = false
         lastHoveredTitle = nil
-        // Retain thumbnailCache so minimized windows keep their captured previews!
-        if thumbnailCache.count > 60 {
-            let now = Date()
-            thumbnailCache = thumbnailCache.filter { now.timeIntervalSince($0.value.date) < 900 }
-        }
+        // Cost-bounded NSCache retains recent thumbnails (up to 12 MB / 25 windows) and auto-evicts under memory pressure
         viewModel.windows.removeAll()
 
         if animated {
@@ -1217,6 +1244,7 @@ final class DockPreviewManager: ObservableObject {
                 AXUIElementPerformAction(closeBtn, kAXPressAction as CFString)
             }
         }
+        thumbnailCache.removeObject(forKey: NSNumber(value: item.id))
         viewModel.windows.removeAll(where: { $0.id == item.id })
         if viewModel.windows.isEmpty {
             hidePreviewPanel(animated: true)

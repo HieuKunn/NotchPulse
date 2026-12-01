@@ -24,6 +24,7 @@ struct ContentView: View {
     @State private var isTopEdgeHovered = false
     @State private var hoverTransitionGeneration = 0
     @State private var anyDropDebounceTask: Task<Void, Never>?
+    @State private var contentDropResetTask: Task<Void, Never>?
 
     @State private var gestureProgress: CGFloat = .zero
 
@@ -388,15 +389,9 @@ struct ContentView: View {
             .conditionalModifier(Defaults[.notchPulseShelf]) { view in
                 view.onDrop(
                     of: [.fileURL, .url, .utf8PlainText, .plainText, .data, .image],
-                    isTargeted: $vm.dragDetectorTargeting
+                    isTargeted: $vm.dropZoneTargeting
                 ) { providers in
-                    guard !ShelfSelectionModel.shared.isDragging else { return false }
-                    vm.dropEvent = true
-                    if vm.notchState == .closed {
-                        vm.open(targetView: .shelf)
-                    }
-                    ShelfStateViewModel.shared.load(providers)
-                    return true
+                    handleNotchDrop(providers: providers)
                 }
             }
             .offset(y: slideOffset)
@@ -563,6 +558,7 @@ struct ContentView: View {
             ScreenEdgeHoverTrackingBridge(
                 regionProvider: { hoverTrackingRegion },
                 isEnabled: { topEdgeTrackingEnabled },
+                isNotchOpen: { vm.notchState == .open },
                 shouldSuppressHover: {
                     HoverTrackingPolicy.shouldSuppressHover(
                         isClosed: vm.notchState == .closed,
@@ -615,18 +611,25 @@ struct ContentView: View {
                 return
             }
 
-            let delay = Defaults[.shakeAutoCloseDelay]
             anyDropDebounceTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
+                try? await Task.sleep(for: .milliseconds(420))
                 guard !Task.isCancelled else { return }
 
-                if vm.dropEvent {
-                    vm.dropEvent = false
+                // If the user is still holding a drag inside the notch region, keep it open!
+                if NSEvent.pressedMouseButtons != 0 && vm.isMouseHovering() {
                     return
                 }
 
-                vm.dropEvent = false
-                if !SharingStateManager.shared.preventNotchClose && !vm.isShelfPinned && !vm.isCalendarPinned && canCloseOnHoverExit {
+                // If a drop just completed, let handleNotchDrop / ShelfView's 1.2s timer manage closing
+                if vm.dropEvent {
+                    return
+                }
+
+                if NSEvent.pressedMouseButtons == 0 {
+                    vm.isCurrentlyDraggingGlobal = false
+                }
+
+                if !SharingStateManager.shared.preventNotchClose && !vm.isShelfPinned && !vm.isCalendarPinned && !vm.isMouseHovering() && canCloseOnHoverExit {
                     self.doClose()
                 }
             }
@@ -659,6 +662,8 @@ struct ContentView: View {
             hoverCloseTask = nil
             anyDropDebounceTask?.cancel()
             anyDropDebounceTask = nil
+            contentDropResetTask?.cancel()
+            contentDropResetTask = nil
             isTopEdgeHovered = false
             isHovering = false
         }
@@ -668,6 +673,8 @@ struct ContentView: View {
             hoverOpenTask = nil
             hoverCloseTask?.cancel()
             hoverCloseTask = nil
+            contentDropResetTask?.cancel()
+            contentDropResetTask = nil
             anyDropDebounceTask?.cancel()
             anyDropDebounceTask = nil
             stopScanPulse()
@@ -1098,13 +1105,43 @@ struct ContentView: View {
                     of: [.fileURL, .url, .utf8PlainText, .plainText, .data, .image],
                     isTargeted: $vm.dragDetectorTargeting
                 ) { providers in
-                    guard !ShelfSelectionModel.shared.isDragging else { return false }
-                    vm.dropEvent = true
-                    vm.open(targetView: .shelf)
-                    ShelfStateViewModel.shared.load(providers)
-                    return true
+                    handleNotchDrop(providers: providers)
                 }
         }
+    }
+
+    private func handleNotchDrop(providers: [NSItemProvider]) -> Bool {
+        guard !ShelfSelectionModel.shared.isDragging else { return false }
+        // Synchronously snapshot all Finder file URLs while NSPasteboard(.drag) is guaranteed valid
+        let draggedFileURLs = ShelfDropService.snapshotDraggedFileURLs()
+        vm.dragDetectorTargeting = false
+        vm.dropZoneTargeting = false
+        vm.shelfDropTargeting = false
+        vm.isCurrentlyDraggingGlobal = false
+        vm.dropEvent = true
+        if vm.notchState == .closed {
+            doOpen(targetView: .shelf)
+        } else if vm.currentView != .shelf {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                vm.currentView = .shelf
+            }
+        }
+        ShelfStateViewModel.shared.load(providers, prefetchedFileURLs: draggedFileURLs)
+
+        contentDropResetTask?.cancel()
+        contentDropResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled else { return }
+            vm.dropEvent = false
+            if !vm.isShelfPinned,
+               !vm.isCalendarPinned,
+               !vm.anyDropZoneTargeting,
+               NSEvent.pressedMouseButtons == 0,
+               !vm.isMouseHovering() {
+                self.doClose()
+            }
+        }
+        return true
     }
 
     private func doOpen(targetView: NotchViews? = nil) {
@@ -1259,9 +1296,12 @@ struct ContentView: View {
             // Keep the grace period longer than the sensor-to-open-notch handoff.
             // The spring needs ~380ms and SwiftUI can briefly emit an exit while
             // replacing the compact hit region with the expanded one.
-            hoverCloseTask?.cancel()
             hoverOpenTask?.cancel()
             hoverOpenTask = nil
+            // If a close countdown is already running while outside, let it finish instead of resetting on every mouse move!
+            if hoverCloseTask != nil {
+                return
+            }
             hoverTransitionGeneration &+= 1
             let transitionGeneration = hoverTransitionGeneration
             let gracePeriodMs = 280
@@ -1274,18 +1314,35 @@ struct ContentView: View {
                 }
                 try? await Task.sleep(for: .milliseconds(gracePeriodMs))
                 guard !Task.isCancelled,
-                      self.hoverTransitionGeneration == transitionGeneration,
-                      !self.isTopEdgeHovered else { return }
+                      self.hoverTransitionGeneration == transitionGeneration else { return }
+
+                // Verify live pointer coordinates so a stale hover state can never trap the notch open
+                let liveRegion = self.hoverTrackingRegion
+                if !liveRegion.isNull && liveRegion.contains(NSEvent.mouseLocation) {
+                    self.isTopEdgeHovered = true
+                    return
+                }
+                self.isTopEdgeHovered = false
+
+                // Self-heal stale SwiftUI .onDrop targeting flags left behind after a cancelled/external drag
+                // (e.g. Dock Downloads stack or inter-app drag where macOS CoreDrag swallowed dragExited/mouseUp).
+                if NSEvent.pressedMouseButtons == 0 && !self.vm.dropEvent {
+                    if self.vm.dragDetectorTargeting { self.vm.dragDetectorTargeting = false }
+                    if self.vm.dropZoneTargeting { self.vm.dropZoneTargeting = false }
+                    if self.vm.shelfDropTargeting { self.vm.shelfDropTargeting = false }
+                    if self.vm.shareDropTargeting { self.vm.shareDropTargeting = false }
+                    if self.vm.anyDropZoneTargeting { self.vm.anyDropZoneTargeting = false }
+                    if self.vm.isCurrentlyDraggingGlobal { self.vm.isCurrentlyDraggingGlobal = false }
+                }
+
+                // A drag hold may become stale after the pointer leaves, but an
+                // actual system share/AirDrop session must retain the notch.
+                if !SharingStateManager.shared.isInteractionActive && !MenuTrackingManager.shared.isMenuTracking {
+                    SharingStateManager.shared.preventNotchClose = false
+                }
 
                 if self.vm.notchState == .open && self.canCloseOnHoverExit {
-                    // A drag hold may become stale after the pointer leaves, but an
-                    // actual system share/AirDrop session must retain the notch.
-                    if !SharingStateManager.shared.isInteractionActive && !MenuTrackingManager.shared.isMenuTracking {
-                        SharingStateManager.shared.preventNotchClose = false
-                        self.doClose()
-                    } else {
-                        withAnimation(animationSpring) { self.isHovering = false }
-                    }
+                    self.doClose()
                 } else {
                     withAnimation(animationSpring) { self.isHovering = false }
                 }
@@ -1314,6 +1371,7 @@ enum HoverTrackingPolicy {
 private struct ScreenEdgeHoverTrackingBridge: NSViewRepresentable {
     let regionProvider: @MainActor () -> CGRect
     let isEnabled: @MainActor () -> Bool
+    let isNotchOpen: @MainActor () -> Bool
     let shouldSuppressHover: @MainActor () -> Bool
     let onHoverChanged: @MainActor (Bool) -> Void
 
@@ -1321,6 +1379,7 @@ private struct ScreenEdgeHoverTrackingBridge: NSViewRepresentable {
         let view = TrackingView()
         view.regionProvider = regionProvider
         view.isEnabled = isEnabled
+        view.isNotchOpen = isNotchOpen
         view.shouldSuppressHover = shouldSuppressHover
         view.onHoverChanged = onHoverChanged
         return view
@@ -1329,9 +1388,11 @@ private struct ScreenEdgeHoverTrackingBridge: NSViewRepresentable {
     func updateNSView(_ nsView: TrackingView, context: Context) {
         nsView.regionProvider = regionProvider
         nsView.isEnabled = isEnabled
+        nsView.isNotchOpen = isNotchOpen
         nsView.shouldSuppressHover = shouldSuppressHover
         nsView.onHoverChanged = onHoverChanged
         nsView.installMonitorsIfNeeded()
+        nsView.syncOpenWatchdog()
         nsView.scheduleEvaluation()
     }
 
@@ -1343,11 +1404,16 @@ private struct ScreenEdgeHoverTrackingBridge: NSViewRepresentable {
     final class TrackingView: NSView {
         var regionProvider: (() -> CGRect)?
         var isEnabled: (() -> Bool)?
+        var isNotchOpen: (() -> Bool)?
         var shouldSuppressHover: (() -> Bool)?
         var onHoverChanged: ((Bool) -> Void)?
 
         private var globalMonitor: Any?
         private var localMonitor: Any?
+        /// Lightweight watchdog active ONLY while the notch is open (0% CPU when closed).
+        /// Catches missed global mouseMoved/mouseUp events across displays, Spaces, Dock drags,
+        /// or transient blockers so an open notch never gets stranded after the cursor leaves.
+        private var openWatchdogTimer: Timer?
         private var lastInside = false
         private var evaluationScheduled = false
 
@@ -1375,6 +1441,7 @@ private struct ScreenEdgeHoverTrackingBridge: NSViewRepresentable {
             } else {
                 window?.acceptsMouseMovedEvents = true
                 installMonitorsIfNeeded()
+                syncOpenWatchdog()
                 scheduleEvaluation()
             }
         }
@@ -1396,7 +1463,34 @@ private struct ScreenEdgeHoverTrackingBridge: NSViewRepresentable {
             }
         }
 
+        func syncOpenWatchdog() {
+            let open = isNotchOpen?() == true
+            if open && window != nil {
+                guard openWatchdogTimer == nil else { return }
+                let timer = Timer(timeInterval: 0.30, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if self.isNotchOpen?() != true {
+                            self.stopOpenWatchdog()
+                            return
+                        }
+                        self.evaluateHover()
+                    }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                openWatchdogTimer = timer
+            } else {
+                stopOpenWatchdog()
+            }
+        }
+
+        private func stopOpenWatchdog() {
+            openWatchdogTimer?.invalidate()
+            openWatchdogTimer = nil
+        }
+
         func stopMonitoring() {
+            stopOpenWatchdog()
             if let globalMonitor {
                 NSEvent.removeMonitor(globalMonitor)
                 self.globalMonitor = nil
@@ -1426,16 +1520,22 @@ private struct ScreenEdgeHoverTrackingBridge: NSViewRepresentable {
             let suppressed = shouldSuppressHover?() == true
             let region = regionProvider?() ?? .null
             let inside = enabled && !suppressed && !region.isNull && region.contains(NSEvent.mouseLocation)
+            let isOpen = isNotchOpen?() == true
 
-            // Re-emit true on movement so hover recovers immediately after a
-            // transient blocker such as Mission Control disappears.
-            if inside || inside != lastInside {
+            // Re-emit true on movement so hover recovers immediately after a transient blocker;
+            // ALSO re-emit false whenever the notch is still open while cursor is outside so a
+            // previously blocked close (e.g. mouse button down / dropEvent / context menu) always recovers.
+            if inside || inside != lastInside || (!inside && isOpen) {
                 lastInside = inside
                 onHoverChanged?(inside)
+            }
+            if !isOpen {
+                stopOpenWatchdog()
             }
         }
 
         deinit {
+            openWatchdogTimer?.invalidate()
             if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
             if let localMonitor { NSEvent.removeMonitor(localMonitor) }
         }

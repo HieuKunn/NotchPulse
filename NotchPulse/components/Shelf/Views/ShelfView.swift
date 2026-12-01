@@ -52,10 +52,17 @@ struct ShelfView: View {
     
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
         guard !selection.isDragging else { return false }
+        // Snapshot all file URLs synchronously while the drag pasteboard is still active
+        // so large multi-file Finder selections never expire mid-load.
+        let draggedFileURLs = ShelfDropService.snapshotDraggedFileURLs()
         isShelfTargeted = false
+        isShelfContainerTargeted = false
         vm.shelfDropTargeting = false
+        vm.dragDetectorTargeting = false
+        vm.dropZoneTargeting = false
+        vm.isCurrentlyDraggingGlobal = false
         vm.dropEvent = true
-        ShelfStateViewModel.shared.load(providers)
+        ShelfStateViewModel.shared.load(providers, prefetchedFileURLs: draggedFileURLs)
         dropEventResetTask?.cancel()
         dropEventResetTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(1200))
@@ -64,8 +71,11 @@ struct ShelfView: View {
             if !vm.isShelfPinned,
                !vm.isCalendarPinned,
                !vm.anyDropZoneTargeting,
+               NSEvent.pressedMouseButtons == 0,
                !vm.isMouseHovering() {
-                vm.close()
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                    vm.close()
+                }
             }
         }
         return true

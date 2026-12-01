@@ -517,30 +517,48 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func scheduleShelfDragAutoClose(for screen: NSScreen) {
         guard let uuid = screen.displayUUID else { return }
         shelfDragAutoCloseTasks[uuid]?.cancel()
+        shelfDragAutoCloseTasks[uuid] = nil
 
-        let delay = Defaults[.shakeAutoCloseDelay]
-        guard delay > 0 else { return }
-
+        // Do NOT close the notch while the user is actively holding a file drag inside the notch region.
+        // Instead, only auto-close if the drag button has been released without triggering a drop.
+        let delay = max(1.5, Defaults[.shakeAutoCloseDelay])
         shelfDragAutoCloseTasks[uuid] = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
-            guard !Task.isCancelled, let self = self else { return }
-            guard let targetVM = self.viewModel(for: screen) else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
+                guard !Task.isCancelled, let self = self else { return }
+                guard let targetVM = self.viewModel(for: screen) else { return }
 
-            // If dropEvent was received, or shelf is pinned, leave it open
-            if targetVM.dropEvent || targetVM.isShelfPinned || targetVM.isCalendarPinned {
+                // If dropEvent was received, or shelf is pinned, leave it open for the user
+                if targetVM.dropEvent || targetVM.isShelfPinned || targetVM.isCalendarPinned {
+                    return
+                }
+
+                // If user is still holding mouse button down over the notch / shelf, keep waiting!
+                // Never slam the notch shut mid-drag (especially when positioning multiple Finder files).
+                if NSEvent.pressedMouseButtons != 0 && (
+                    targetVM.isMouseHovering() ||
+                    targetVM.shelfDropTargeting ||
+                    targetVM.shareDropTargeting ||
+                    targetVM.dropZoneTargeting ||
+                    targetVM.dragDetectorTargeting
+                ) {
+                    continue
+                }
+
+                // Drag button released or cursor moved away -> cleanly release drag state and close
+                targetVM.dragDetectorTargeting = false
+                targetVM.dropZoneTargeting = false
+                targetVM.shelfDropTargeting = false
+                targetVM.shareDropTargeting = false
+                targetVM.anyDropZoneTargeting = false
+                targetVM.isCurrentlyDraggingGlobal = false
+                self.notchWindow(for: screen)?.endFileDragTargeting()
+                if targetVM.notchState == .open && !targetVM.isMouseHovering() {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                        targetVM.close()
+                    }
+                }
                 return
-            }
-
-            // While the user holds the file directly over the shelf drop area, don't close
-            if targetVM.shelfDropTargeting || targetVM.shareDropTargeting || targetVM.dropZoneTargeting {
-                return
-            }
-
-            targetVM.dragDetectorTargeting = false
-            targetVM.isCurrentlyDraggingGlobal = false
-            self.notchWindow(for: screen)?.endFileDragTargeting()
-            if targetVM.notchState == .open {
-                targetVM.close()
             }
         }
     }
@@ -574,16 +592,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         targetVM.dragDetectorTargeting = false
         
         dragExitDebounceTasks[uuid] = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(600))
+            try? await Task.sleep(for: .milliseconds(380))
             guard !Task.isCancelled, let self = self else { return }
             
             guard let targetVM = self.viewModel(for: screen) else { return }
-            guard !targetVM.anyDropZoneTargeting && !targetVM.dropEvent else { return }
+            // Re-check live pointer: if the user moved back into the notch or is actively over a drop zone while button is down, stay open
+            if NSEvent.pressedMouseButtons != 0 && (targetVM.isMouseHovering() || targetVM.shelfDropTargeting || targetVM.shareDropTargeting) {
+                return
+            }
+            guard !targetVM.dropEvent else { return }
 
+            targetVM.dragDetectorTargeting = false
+            targetVM.dropZoneTargeting = false
+            targetVM.shelfDropTargeting = false
+            targetVM.shareDropTargeting = false
+            targetVM.anyDropZoneTargeting = false
             targetVM.isCurrentlyDraggingGlobal = false
             self.notchWindow(for: screen)?.endFileDragTargeting()
-            if !targetVM.isShelfPinned && !targetVM.isCalendarPinned && targetVM.notchState == .open {
-                targetVM.close()
+            if !targetVM.isShelfPinned && !targetVM.isCalendarPinned && targetVM.notchState == .open && !targetVM.isMouseHovering() {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                    targetVM.close()
+                }
             }
         }
     }
@@ -600,17 +629,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         targetVM.isCurrentlyDraggingGlobal = false
         
         dragExitDebounceTasks[uuid] = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(400))
+            try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled, let self = self else { return }
             guard let targetVM = self.viewModel(for: screen) else { return }
             self.notchWindow(for: screen)?.endFileDragTargeting()
             
-            // If dropEvent was received, leave shelf open so the user can see their added item
+            // Clear any stale SwiftUI .onDrop targeting flags left behind after a cancelled/external drag (e.g. Dock Downloads)
+            if NSEvent.pressedMouseButtons == 0 {
+                targetVM.dragDetectorTargeting = false
+                targetVM.dropZoneTargeting = false
+                targetVM.shelfDropTargeting = false
+                targetVM.shareDropTargeting = false
+                targetVM.anyDropZoneTargeting = false
+            }
+            
+            // If dropEvent was received, ShelfView/ContentView's drop reset task owns auto-closing after 1.2s
             if targetVM.dropEvent {
                 return
             }
-            if !targetVM.isShelfPinned && !targetVM.isCalendarPinned && !targetVM.anyDropZoneTargeting && targetVM.notchState == .open {
-                targetVM.close()
+            if !targetVM.isShelfPinned && !targetVM.isCalendarPinned && targetVM.notchState == .open && !targetVM.isMouseHovering() {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                    targetVM.close()
+                }
             }
         }
     }

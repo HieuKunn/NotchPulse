@@ -24,6 +24,7 @@ final class LaunchpadDragCoordinator: ObservableObject {
 
     private var tileFrames: [String: CGRect] = [:]
     private var orderedTileIds: [String] = []
+    private var tileIndexOffset: Int = 0
     private var folderCardRect: CGRect = .zero
     private var canvasSize: CGSize = .zero
 
@@ -44,9 +45,10 @@ final class LaunchpadDragCoordinator: ObservableObject {
         folderCardRect = rect
     }
 
-    func updateTileFrames(orderedIds: [String], frames: [String: CGRect]) {
+    func updateTileFrames(orderedIds: [String], frames: [String: CGRect], baseIndexOffset: Int = 0) {
         orderedTileIds = orderedIds
         tileFrames = frames
+        tileIndexOffset = baseIndexOffset
     }
 
     func beginDrag(node: LaunchpadNode, fromFolderId: UUID? = nil, at location: CGPoint) {
@@ -260,11 +262,11 @@ final class LaunchpadDragCoordinator: ObservableObject {
     }
 
     private func computeNearestInsertIndex(at point: CGPoint, excluding excludedId: String) -> Int? {
-        guard !orderedTileIds.isEmpty else { return 0 }
+        guard !orderedTileIds.isEmpty else { return tileIndexOffset }
 
         // Filter out the excluded id so candidate slots map directly to positions in the remaining list
         let validIds = orderedTileIds.filter { $0 != excludedId }
-        guard !validIds.isEmpty else { return 0 }
+        guard !validIds.isEmpty else { return tileIndexOffset }
 
         var bestIdx: Int?
         var bestDist: CGFloat = .greatestFiniteMagnitude
@@ -283,9 +285,9 @@ final class LaunchpadDragCoordinator: ObservableObject {
         if let lastId = validIds.last,
            let lastRect = tileFrames[lastId],
            point.y > lastRect.maxY + 8 || (point.x > lastRect.maxX + 4 && point.y > lastRect.minY) {
-            return validIds.count
+            return tileIndexOffset + validIds.count
         }
-        return bestIdx.map { max(0, min($0, validIds.count)) }
+        return bestIdx.map { tileIndexOffset + max(0, min($0, validIds.count)) }
     }
 
     private func cancelEdgeTimer() {
