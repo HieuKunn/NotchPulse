@@ -7,6 +7,14 @@
         <language>en</language>
         <item>
             <title>5.7</title>
+            <pubDate>Tue, 01 Dec 2026 05:26:40 +0000</pubDate>
+            <sparkle:version>513</sparkle:version>
+            <sparkle:shortVersionString>5.7</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/HieuKunn/NotchPulse-Release-for-everyone/releases/download/v5.7/NotchPulse.app.zip" length="21368816" type="application/octet-stream" sparkle:edSignature="/WFQsxUdAt3sm9LnlV9652ijANNgNMMuNj+cchMQl4ACimIyr2DgSqQ3d4rVzk1ZdOUFbQSo28ntyr+FpIwTDQ=="/>
+        </item>
+        <item>
+            <title>5.7</title>
             <pubDate>Tue, 01 Dec 2026 04:57:16 +0000</pubDate>
             <sparkle:version>512</sparkle:version>
             <sparkle:shortVersionString>5.7</sparkle:shortVersionString>
@@ -20,14 +28,6 @@
             <sparkle:shortVersionString>5.7</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <enclosure url="https://github.com/HieuKunn/NotchPulse-Release-for-everyone/releases/download/v5.7/NotchPulse.app.zip" length="21337043" type="application/octet-stream" sparkle:edSignature="o2+HBZOGe7L44FBaYxip8+qyS2q1CeDCuRoBcTPE5og55fFeKyYDgYkEZcHyBs98A2MQjPp9mo52nznCT4RjCw=="/>
-        </item>
-        <item>
-            <title>5.7</title>
-            <pubDate>Wed, 25 Nov 2026 06:34:26 +0000</pubDate>
-            <sparkle:version>510</sparkle:version>
-            <sparkle:shortVersionString>5.7</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/HieuKunn/NotchPulse-Release-for-everyone/releases/download/v5.7/NotchPulse.app.zip" length="21333250" type="application/octet-stream" sparkle:edSignature="nq6ajfDilVL+N5PH8l4CiCvbUKXJnNvx8+x08TNcmyACgsS/+JaxZgcQpa/OcQuQfeJRhvaE3jZJUfw3vKVSAw=="/>
         </item>
     </channel>
 </rss>
