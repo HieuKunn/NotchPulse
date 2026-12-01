@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import IOKit
 import LocalAuthentication
 
 enum NotchPulseVaultError: LocalizedError {
@@ -50,42 +51,119 @@ enum NotchPulseVault {
     /// `sessionLock` alongside the key so the two can never be observed out of step.
     nonisolated(unsafe) private static var _lastActivityAt: Date?
 
+    // MARK: - Hardware-Bound Encrypted File Storage (Zero Keychain ACL Prompts Across Restarts & Updates)
+
+    nonisolated private static var vaultFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+        let dir = appSupport.appendingPathComponent("NotchPulse", isDirectory: true)
+        return dir.appendingPathComponent("vault.enc")
+    }
+
+    nonisolated private static var hasLocalVaultFile: Bool {
+        FileManager.default.fileExists(atPath: vaultFileURL.path)
+    }
+
+    nonisolated private static func hardwarePlatformUUID() -> String {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        guard service != 0 else { return Host.current().localizedName ?? "notchpulse-local" }
+        defer { IOObjectRelease(service) }
+        if let prop = IORegistryEntryCreateCFProperty(service, "IOPlatformUUID" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String,
+           !prop.isEmpty {
+            return prop
+        }
+        return Host.current().localizedName ?? "notchpulse-local"
+    }
+
+    nonisolated private static func localWrappingKey() -> SymmetricKey {
+        let seed = "\(hardwarePlatformUUID()):\(getuid()):com.hieukunn.notchpulse.vault.v2"
+        let inputKey = SymmetricKey(data: Data(seed.utf8))
+        return HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: inputKey,
+            salt: Data("NotchPulse-Hardware-Vault-Salt-v2".utf8),
+            info: Data("NotchPulse-UnifiedVaultPayload".utf8),
+            outputByteCount: 32
+        )
+    }
+
+    nonisolated private static func readLocalVaultPayload() -> UnifiedVaultPayload? {
+        let url = vaultFileURL
+        guard let ciphertext = try? Data(contentsOf: url), !ciphertext.isEmpty else { return nil }
+        guard let sealed = try? AES.GCM.SealedBox(combined: ciphertext),
+              let plaintext = try? AES.GCM.open(sealed, using: localWrappingKey()),
+              let payload = try? JSONDecoder().decode(UnifiedVaultPayload.self, from: plaintext) else {
+            return nil
+        }
+        return payload
+    }
+
+    nonisolated private static func writeLocalVaultPayload(_ payload: UnifiedVaultPayload) throws {
+        let url = vaultFileURL
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let encoded = try JSONEncoder().encode(payload)
+        let sealed = try AES.GCM.seal(encoded, using: localWrappingKey())
+        guard let combined = sealed.combined else {
+            throw NotchPulseVaultError.encryptionFailed
+        }
+        try combined.write(to: url, options: .atomic)
+        // Restrict file permissions strictly to owner read/write (0600)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    nonisolated private static func cleanupLegacyKeychainItems() {
+        if NotchPulseKeychainManager.exists(account: sessionKeyAccount) {
+            try? NotchPulseKeychainManager.delete(account: sessionKeyAccount)
+        }
+        if NotchPulseKeychainManager.exists(account: passwordBlobAccount) {
+            try? NotchPulseKeychainManager.delete(account: passwordBlobAccount)
+        }
+    }
+
     nonisolated private static func tryAutoLoadKey() -> SymmetricKey? {
+        // 1. Primary path: Silent hardware-bound AES-256-GCM encrypted vault (never triggers macOS Keychain password dialogs)
+        if let payload = readLocalVaultPayload() {
+            let key = SymmetricKey(data: payload.keyData)
+            sessionLock.lock()
+            _cachedPassword = payload.passwordData
+            sessionLock.unlock()
+            return key
+        }
+
+        // 2. One-time silent migration from legacy Keychain (strictly non-interactive; never pops up a prompt)
         if NotchPulseKeychainManager.exists(account: sessionKeyAccount) {
             if let data = try? NotchPulseKeychainManager.readSilently(account: sessionKeyAccount) {
-                // 1. Unified payload (JSON with key + password)
                 if let payload = try? JSONDecoder().decode(UnifiedVaultPayload.self, from: data) {
                     let key = SymmetricKey(data: payload.keyData)
                     sessionLock.lock()
                     _cachedPassword = payload.passwordData
                     sessionLock.unlock()
+                    if (try? writeLocalVaultPayload(payload)) != nil {
+                        cleanupLegacyKeychainItems()
+                    }
                     return key
                 }
 
-                // 2. Legacy 32-byte raw key migration
+                // Legacy 32-byte raw key migration
                 let key = SymmetricKey(data: data)
+                var migratedPassword: Data? = nil
                 if NotchPulseKeychainManager.exists(account: passwordBlobAccount) {
                     if let ciphertext = try? NotchPulseKeychainManager.readSilently(account: passwordBlobAccount),
                        let sealed = try? AES.GCM.SealedBox(combined: ciphertext),
                        let plaintext = try? AES.GCM.open(sealed, using: key) {
+                        migratedPassword = plaintext
                         sessionLock.lock()
                         _cachedPassword = plaintext
                         sessionLock.unlock()
-                        let unified = UnifiedVaultPayload(keyData: data, passwordData: plaintext)
-                        if let encoded = try? JSONEncoder().encode(unified),
-                           (try? NotchPulseKeychainManager.save(account: sessionKeyAccount, data: encoded)) != nil {
-                            try? NotchPulseKeychainManager.delete(account: passwordBlobAccount)
-                            NSLog("[NotchPulseVault] Successfully migrated legacy passwordBlob to unified sessionKey.")
-                        }
-                    } else {
-                        // Obsolete or unreadable legacy password blob — clean it up so it never prompts
-                        try? NotchPulseKeychainManager.delete(account: passwordBlobAccount)
                     }
+                }
+                let unified = UnifiedVaultPayload(keyData: data, passwordData: migratedPassword)
+                if (try? writeLocalVaultPayload(unified)) != nil {
+                    cleanupLegacyKeychainItems()
                 }
                 return key
             }
         } else if NotchPulseKeychainManager.exists(account: passwordBlobAccount) {
-            // Standalone legacy item without a session key — clean it up
             try? NotchPulseKeychainManager.delete(account: passwordBlobAccount)
         }
         return nil
@@ -109,23 +187,18 @@ enum NotchPulseVault {
             return key
         }
 
-        // If an existing sessionKey already exists in Keychain, DO NOT destroy it by minting an empty replacement!
-        if NotchPulseKeychainManager.exists(account: sessionKeyAccount) {
-            NSLog("[NotchPulseVault] Existing sessionKey in Keychain could not be loaded silently; preserving existing item.")
+        // If an existing vault/keychain item exists but couldn't be read silently, preserve it
+        if hasLocalVaultFile || NotchPulseKeychainManager.exists(account: sessionKeyAccount) {
+            NSLog("[NotchPulseVault] Existing vault could not be loaded silently; preserving existing item.")
             return nil
         }
-        
-        // Generate new key ONLY on clean initial setup when no key exists at all
+
+        // Generate new key ONLY on clean initial setup when no vault exists at all
         let key = SymmetricKey(size: .bits256)
         let keyData = key.withUnsafeBytes { Data($0) }
         let payload = UnifiedVaultPayload(keyData: keyData, passwordData: nil)
-        guard let encoded = try? JSONEncoder().encode(payload),
-              (try? NotchPulseKeychainManager.save(
-                account: sessionKeyAccount,
-                data: encoded,
-                accessControl: nil
-              )) != nil else {
-            NSLog("[NotchPulseVault] Could not persist the new session key; refusing to use an ephemeral key.")
+        guard (try? writeLocalVaultPayload(payload)) != nil else {
+            NSLog("[NotchPulseVault] Could not persist the new local vault; refusing to use an ephemeral key.")
             return nil
         }
         sessionLock.lock()
@@ -254,7 +327,7 @@ enum NotchPulseVault {
     }
 
     nonisolated static func hasSessionKey() -> Bool {
-        NotchPulseKeychainManager.exists(account: sessionKeyAccount)
+        hasLocalVaultFile || NotchPulseKeychainManager.exists(account: sessionKeyAccount)
     }
 
     /// Ensures the session key is unlocked and ready for use.
@@ -269,6 +342,7 @@ enum NotchPulseVault {
             return
         }
 
+        // One-time interactive migration from legacy macOS Keychain into silent hardware-bound vault
         if NotchPulseKeychainManager.exists(account: sessionKeyAccount) {
             let context = LAContext()
             context.localizedReason = reason.isEmpty ? "Authenticate to unlock NotchPulse Face ID session" : reason
@@ -280,13 +354,20 @@ enum NotchPulseVault {
                     _cachedPassword = payload.passwordData
                     _lastActivityAt = Date()
                 }
+                if (try? writeLocalVaultPayload(payload)) != nil {
+                    cleanupLegacyKeychainItems()
+                }
                 NotificationCenter.default.post(name: .secureCredentialSessionDidChange, object: nil)
                 return
             } else if data.count == 32 {
                 let key = SymmetricKey(data: data)
+                let migratedPayload = UnifiedVaultPayload(keyData: data, passwordData: nil)
                 sessionLock.withLock {
                     _cachedKey = key
                     _lastActivityAt = Date()
+                }
+                if (try? writeLocalVaultPayload(migratedPayload)) != nil {
+                    cleanupLegacyKeychainItems()
                 }
                 NotificationCenter.default.post(name: .secureCredentialSessionDidChange, object: nil)
                 return
@@ -305,50 +386,47 @@ enum NotchPulseVault {
         } catch let laError as LAError where laError.code == .userCancel || laError.code == .appCancel || laError.code == .systemCancel {
             throw laError
         } catch {
-            NSLog("[NotchPulseVault] Unlock failed during fresh setup (\(error.localizedDescription)); resetting unreadable Keychain items.")
+            NSLog("[NotchPulseVault] Unlock failed during fresh setup (\(error.localizedDescription)); resetting unreadable vault items.")
         }
 
         if cachedKey() == nil {
-            try? NotchPulseKeychainManager.delete(account: sessionKeyAccount)
-            try? NotchPulseKeychainManager.delete(account: passwordBlobAccount)
+            try? FileManager.default.removeItem(at: vaultFileURL)
+            cleanupLegacyKeychainItems()
             guard ensureSessionKey() != nil else {
                 throw NotchPulseVaultError.sessionLocked
             }
         }
     }
 
-    /// Proactively verifies and pre-warms Keychain access on the user's desktop immediately at app launch or after update.
+    /// Proactively pre-warms the local hardware-bound vault silently at app launch.
+    /// Never shows any macOS Keychain or system password prompt.
     nonisolated static func preflightKeychainAuthorization() {
-        guard NotchPulseKeychainManager.exists(account: sessionKeyAccount) else { return }
+        guard hasLocalVaultFile || NotchPulseKeychainManager.exists(account: sessionKeyAccount) else { return }
         Task.detached(priority: .userInitiated) {
-            // Single Keychain request loads both session key and stored password
-            _ = ensureSessionKey()
+            _ = tryAutoLoadKey()
         }
     }
 
     /// Checked without needing the key itself, so this stays answerable precisely when the key can't be read.
     nonisolated static var hasSessionEncryptedData: Bool {
-        NotchPulseKeychainManager.exists(account: sessionKeyAccount)
+        hasLocalVaultFile
+            || NotchPulseKeychainManager.exists(account: sessionKeyAccount)
             || NotchPulseSecureFaceStore.exists
     }
 
-    /// Clears the cached session key. Next save/read requires Touch ID again.
+    /// Clears the cached session key.
     nonisolated static func lockSession() {
         setCachedKey(nil)
     }
 
-    /// Encrypts and stores `passwordBytes` inside the unified Keychain item.
+    /// Encrypts and stores `passwordBytes` inside the hardware-bound local vault.
     nonisolated static func savePassword(_ passwordBytes: Data) throws {
         guard !passwordBytes.isEmpty else { throw NotchPulseVaultError.emptyPassword }
         guard let key = cachedKey() ?? ensureSessionKey() else { throw NotchPulseVaultError.sessionLocked }
         let keyData = key.withUnsafeBytes { Data($0) }
         let payload = UnifiedVaultPayload(keyData: keyData, passwordData: passwordBytes)
-        let encoded = try JSONEncoder().encode(payload)
-        try NotchPulseKeychainManager.save(account: sessionKeyAccount, data: encoded)
-
-        if NotchPulseKeychainManager.exists(account: passwordBlobAccount) {
-            try? NotchPulseKeychainManager.delete(account: passwordBlobAccount)
-        }
+        try writeLocalVaultPayload(payload)
+        cleanupLegacyKeychainItems()
 
         sessionLock.lock()
         _cachedPassword = passwordBytes
@@ -397,11 +475,8 @@ enum NotchPulseVault {
         guard let key = cachedKey() ?? ensureSessionKey() else { throw NotchPulseVaultError.sessionLocked }
         let keyData = key.withUnsafeBytes { Data($0) }
         let payload = UnifiedVaultPayload(keyData: keyData, passwordData: nil)
-        let encoded = try JSONEncoder().encode(payload)
-        try NotchPulseKeychainManager.save(account: sessionKeyAccount, data: encoded)
-        if NotchPulseKeychainManager.exists(account: passwordBlobAccount) {
-            try? NotchPulseKeychainManager.delete(account: passwordBlobAccount)
-        }
+        try writeLocalVaultPayload(payload)
+        cleanupLegacyKeychainItems()
         sessionLock.lock()
         if var pwd = _cachedPassword {
             pwd.resetBytes(in: 0..<pwd.count)

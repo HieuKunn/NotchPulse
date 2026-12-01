@@ -43,17 +43,18 @@ enum NotchPulseKeychainManager {
     }
 
     /// Reads an item without presenting any UI/dialog to the user.
-    /// If user interaction or authentication prompt is needed, throws immediately.
+    /// Strictly suppresses macOS Keychain password prompts (critical for ad-hoc signed builds on launch).
     nonisolated static func readSilently(account: String) throws -> Data {
-        // 1. First attempt direct query without LAContext.
-        // Items saved with kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly (such as our unified sessionKey)
-        // succeed immediately even on the lock screen without any prompt or UI evaluation.
+        let context = LAContext()
+        context.interactionNotAllowed = true
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
+            kSecUseAuthenticationContext as String: context
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
@@ -63,11 +64,7 @@ enum NotchPulseKeychainManager {
         if status == errSecItemNotFound {
             throw KeychainError.itemNotFound
         }
-
-        // 2. Fall back to LAContext with interaction suppressed if the item requires SecAccessControl
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        return try read(account: account, context: context)
+        throw KeychainError.authenticationFailed
     }
 
     /// Pass an `LAContext` to authorize a read on an access-controlled item — the OS presents the prompt during this call.

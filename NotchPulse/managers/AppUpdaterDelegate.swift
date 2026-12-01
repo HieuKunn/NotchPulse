@@ -51,12 +51,10 @@ class AppUpdaterDelegate: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDel
 
     // MARK: - SPUStandardUserDriverDelegate
     
-    /// Returns false so Sparkle delegates presenting the scheduled update to us.
-    /// In an accessory (LSUIElement) app, Sparkle's default scheduler defers showing the update alert
-    /// until NSApplicationDidBecomeActiveNotification, which never fires for menu-bar apps.
-    /// By returning false, we intercept it and immediately invoke checkForUpdates() with .regular policy.
+    /// Let Sparkle's standard driver present scheduled updates cleanly instead of leaving
+    /// an unfinished background session that locks `updater.canCheckForUpdates` to `false`.
     func standardUserDriverShouldHandleShowingScheduledUpdate(_ update: SUAppcastItem, andInImmediateFocus immediateFocus: Bool) -> Bool {
-        return false
+        return true
     }
 
     /// Called before an update dialog is presented.
@@ -67,11 +65,7 @@ class AppUpdaterDelegate: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDel
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
             AppDelegate.shared?.collapseAllNotches(force: true)
-            
-            if !handleShowingUpdate {
-                SettingsWindowController.shared.updaterController?.updater.checkForUpdates()
-            }
-            
+
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 NSApp.activate(ignoringOtherApps: true)
                 for window in NSApp.windows where window.className.contains("SU") || window.title.contains("Update") {
