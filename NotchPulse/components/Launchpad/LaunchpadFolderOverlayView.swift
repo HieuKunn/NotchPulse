@@ -10,6 +10,7 @@ struct LaunchpadFolderOverlayView: View {
     let iconSize: CGFloat
     let showLabels: Bool
     let canvasSize: CGSize
+    var isHiddenGestureHost: Bool = false
     var onOpenApp: (LaunchpadAppItem) -> Void
     var onRequestTrash: (LaunchpadAppItem) -> Void
     var onDismiss: () -> Void
@@ -19,7 +20,7 @@ struct LaunchpadFolderOverlayView: View {
     @ObservedObject var windowController: LaunchpadWindowController
 
     @State private var folderTitle: String = ""
-    @State private var tileFrames: [String: CGRect] = [:]
+    @State private var cardRectInCanvas: CGRect = .zero
     @State private var isMouseSwipingFolder = false
     @FocusState private var isTitleFocused: Bool
 
@@ -33,13 +34,42 @@ struct LaunchpadFolderOverlayView: View {
         return ideal.rounded()
     }
 
+    private func slotLayoutMetrics(
+        cardSize: CGFloat,
+        hasMultiplePages: Bool
+    ) -> (
+        horizontalPadding: CGFloat,
+        topPadding: CGFloat,
+        bottomPadding: CGFloat,
+        colSpacing: CGFloat,
+        rowSpacing: CGFloat,
+        cellWidth: CGFloat,
+        cellHeight: CGFloat
+    ) {
+        let horizontalPadding: CGFloat = 28
+        let topPadding: CGFloat = 26
+        let bottomPadding: CGFloat = hasMultiplePages ? 44 : 26
+        let colSpacing: CGFloat = 12
+        let rowSpacing: CGFloat = 10
+
+        let gridWidth = max(240, cardSize - horizontalPadding * 2)
+        let gridHeight = max(240, cardSize - topPadding - bottomPadding)
+        let cellWidth = (gridWidth - colSpacing * CGFloat(folderColumns - 1)) / CGFloat(folderColumns)
+        let cellHeight = (gridHeight - rowSpacing * CGFloat(folderRows - 1)) / CGFloat(folderRows)
+        return (horizontalPadding, topPadding, bottomPadding, colSpacing, rowSpacing, cellWidth, cellHeight)
+    }
+
     private var displayApps: [LaunchpadAppItem] {
-        guard dragCoordinator.isDragging,
-              !dragCoordinator.isFolderHiddenForExtraction,
-              let activeNode = dragCoordinator.activeNode,
-              let activeApp = activeNode.asApp,
-              dragCoordinator.sourceFolderId == folder.id
+        guard !isHiddenGestureHost,
+              dragCoordinator.isDragging,
+              let activeApp = dragCoordinator.activeNode?.asApp
         else {
+            return folder.items
+        }
+
+        let isInternalReorder = (dragCoordinator.sourceFolderId == folder.id && !dragCoordinator.isFolderHiddenForExtraction)
+        let isSpringLoadedTarget = (dragCoordinator.springLoadedFolderId == folder.id)
+        guard isInternalReorder || isSpringLoadedTarget else {
             return folder.items
         }
 
@@ -50,7 +80,7 @@ struct LaunchpadFolderOverlayView: View {
             result.insert(activeApp, at: clamped)
             return result
         }
-        return folder.items
+        return isSpringLoadedTarget ? (remaining + [activeApp]) : folder.items
     }
 
     private var folderPages: [[LaunchpadAppItem]] {
@@ -77,21 +107,12 @@ struct LaunchpadFolderOverlayView: View {
         let hasMultiplePages = pages.count > 1
 
         // Exact 3x3 layout math so all 3 rows (both icon AND text label) always fit inside the square with zero overflow
-        let horizontalPadding: CGFloat = 28
-        let topPadding: CGFloat = 26
-        let bottomPadding: CGFloat = hasMultiplePages ? 44 : 26
-        let colSpacing: CGFloat = 12
-        let rowSpacing: CGFloat = 10
-
-        let gridWidth = max(240, cardSize - horizontalPadding * 2)
-        let gridHeight = max(240, cardSize - topPadding - bottomPadding)
-        let cellWidth = (gridWidth - colSpacing * CGFloat(folderColumns - 1)) / CGFloat(folderColumns)
-        let cellHeight = (gridHeight - rowSpacing * CGFloat(folderRows - 1)) / CGFloat(folderRows)
+        let layout = slotLayoutMetrics(cardSize: cardSize, hasMultiplePages: hasMultiplePages)
 
         // Reserve exact vertical budget for label + VStack spacing + tile padding inside each of the 3 rows
         let labelOverhead: CGFloat = showLabels ? 30 : 6
-        let maxIconByHeight = (cellHeight - labelOverhead) / 1.06
-        let maxIconByWidth = cellWidth * 0.66
+        let maxIconByHeight = (layout.cellHeight - labelOverhead) / 1.06
+        let maxIconByWidth = layout.cellWidth * 0.66
         let fittedFolderIconSize = max(44, min(iconSize, min(maxIconByHeight, maxIconByWidth))).rounded(.down)
 
         ZStack {
@@ -157,16 +178,14 @@ struct LaunchpadFolderOverlayView: View {
                         baseOffset: -CGFloat(clampedPageIndex) * cardSize
                     ) {
                         HStack(spacing: 0) {
-                            ForEach(Array(pages.enumerated()), id: \.offset) { pageIdx, pageApps in
-                                let isCurrentFolderPage = (pageIdx == clampedPageIndex)
-
+                            ForEach(Array(pages.enumerated()), id: \.offset) { _, pageApps in
                                 LazyVGrid(
                                     columns: Array(
-                                        repeating: GridItem(.fixed(cellWidth), spacing: colSpacing),
+                                        repeating: GridItem(.fixed(layout.cellWidth), spacing: layout.colSpacing),
                                         count: folderColumns
                                     ),
                                     alignment: .leading,
-                                    spacing: rowSpacing
+                                    spacing: layout.rowSpacing
                                 ) {
                                     ForEach(pageApps, id: \.id) { app in
                                         let node = LaunchpadNode.app(app)
@@ -180,35 +199,20 @@ struct LaunchpadFolderOverlayView: View {
                                             isBeingDragged: dragCoordinator.activeNode?.id == node.id,
                                             isKeyboardHighlighted: false,
                                             sourceFolderId: folder.id,
-                                            slotWidth: cellWidth,
+                                            slotWidth: layout.cellWidth,
                                             onOpenApp: onOpenApp,
                                             onOpenFolder: { _ in },
                                             onRequestTrash: onRequestTrash,
                                             manager: manager,
                                             dragCoordinator: dragCoordinator
                                         )
-                                        .frame(width: cellWidth, height: cellHeight, alignment: .top)
-                                        .background(
-                                            GeometryReader { geo in
-                                                Color.clear
-                                                    .onAppear {
-                                                        guard isCurrentFolderPage, !dragCoordinator.isDragging else { return }
-                                                        tileFrames[node.id] = geo.frame(in: .named("LaunchpadCanvas"))
-                                                        syncDragFrames()
-                                                    }
-                                                    .onChange(of: geo.frame(in: .named("LaunchpadCanvas"))) { _, newFrame in
-                                                        guard isCurrentFolderPage, !dragCoordinator.isDragging else { return }
-                                                        tileFrames[node.id] = newFrame
-                                                        syncDragFrames()
-                                                    }
-                                            }
-                                        )
+                                        .frame(width: layout.cellWidth, height: layout.cellHeight, alignment: .top)
                                     }
                                 }
                                 .animation(.spring(response: 0.30, dampingFraction: 0.84), value: pageApps.map(\.id))
-                                .padding(.horizontal, horizontalPadding)
-                                .padding(.top, topPadding)
-                                .padding(.bottom, bottomPadding)
+                                .padding(.horizontal, layout.horizontalPadding)
+                                .padding(.top, layout.topPadding)
+                                .padding(.bottom, layout.bottomPadding)
                                 .frame(width: cardSize, height: cardSize, alignment: .topLeading)
                             }
                         }
@@ -297,10 +301,13 @@ struct LaunchpadFolderOverlayView: View {
                     GeometryReader { geo in
                         Color.clear
                             .onAppear {
-                                dragCoordinator.updateFolderCardFrame(geo.frame(in: .named("LaunchpadCanvas")))
+                                let rect = geo.frame(in: .named("LaunchpadCanvas"))
+                                cardRectInCanvas = rect
+                                syncDeterministicSlotFrames(cardRect: rect)
                             }
                             .onChange(of: geo.frame(in: .named("LaunchpadCanvas"))) { _, rect in
-                                dragCoordinator.updateFolderCardFrame(rect)
+                                cardRectInCanvas = rect
+                                syncDeterministicSlotFrames(cardRect: rect)
                             }
                     }
                 )
@@ -312,7 +319,7 @@ struct LaunchpadFolderOverlayView: View {
             folderTitle = folder.name
             manager.clampActiveFolderPageIndex()
             windowController.folderSwipeState.offset = 0
-            syncDragFrames()
+            syncDeterministicSlotFrames(cardRect: cardRectInCanvas)
         }
         .onChange(of: folder.name) { _, newName in
             if !isTitleFocused {
@@ -321,13 +328,16 @@ struct LaunchpadFolderOverlayView: View {
         }
         .onChange(of: folder.items) { _, _ in
             manager.clampActiveFolderPageIndex()
-            syncDragFrames()
+            syncDeterministicSlotFrames(cardRect: cardRectInCanvas)
         }
         .onChange(of: manager.activeFolderPageIndex) { _, _ in
-            tileFrames.removeAll()
-            DispatchQueue.main.async {
-                syncDragFrames()
-            }
+            syncDeterministicSlotFrames(cardRect: cardRectInCanvas)
+        }
+        .onChange(of: dragCoordinator.isDragging) { _, _ in
+            syncDeterministicSlotFrames(cardRect: cardRectInCanvas)
+        }
+        .onChange(of: dragCoordinator.springLoadedFolderId) { _, _ in
+            syncDeterministicSlotFrames(cardRect: cardRectInCanvas)
         }
         .onDisappear {
             commitTitle()
@@ -339,20 +349,57 @@ struct LaunchpadFolderOverlayView: View {
         manager.renameFolder(folderId: folder.id, name: folderTitle)
     }
 
-    private func syncDragFrames() {
-        guard !dragCoordinator.isFolderHiddenForExtraction else { return }
+    private func syncDeterministicSlotFrames(cardRect: CGRect) {
+        guard !isHiddenGestureHost, !cardRect.isEmpty else { return }
+
+        let cardSize = squareCardSize
+        let restingOrigin = CGPoint(
+            x: cardRect.midX - cardSize / 2,
+            y: cardRect.midY - cardSize / 2
+        )
+        let restingCardRect = CGRect(origin: restingOrigin, size: CGSize(width: cardSize, height: cardSize))
+        dragCoordinator.updateFolderCardFrame(restingCardRect)
+
+        let isInternal = (dragCoordinator.sourceFolderId == folder.id && !dragCoordinator.isFolderHiddenForExtraction)
+        let isSpringTarget = (dragCoordinator.springLoadedFolderId == folder.id)
+        let remainingApps: [LaunchpadAppItem]
+        if (isInternal || isSpringTarget), let activeApp = dragCoordinator.activeNode?.asApp {
+            remainingApps = folder.items.filter { $0.id != activeApp.id }
+        } else {
+            remainingApps = folder.items
+        }
+
         let pageIdx = clampedPageIndex
         let start = pageIdx * itemsPerPage
-        guard start < folder.items.count else {
-            dragCoordinator.updateTileFrames(orderedIds: [], frames: [:], baseIndexOffset: start)
+        guard start < remainingApps.count else {
+            dragCoordinator.updateTileFrames(
+                orderedIds: [],
+                frames: [:],
+                baseIndexOffset: start,
+                folderItemsPerPage: itemsPerPage
+            )
             return
         }
-        let end = min(start + itemsPerPage, folder.items.count)
-        let pageSlice = folder.items[start..<end]
+
+        let end = min(start + itemsPerPage, remainingApps.count)
+        let pageSlice = Array(remainingApps[start..<end])
+        let layout = slotLayoutMetrics(cardSize: cardSize, hasMultiplePages: folderPages.count > 1)
+
+        var frames: [String: CGRect] = [:]
+        frames.reserveCapacity(pageSlice.count)
+        for (idx, app) in pageSlice.enumerated() {
+            let col = idx % folderColumns
+            let row = idx / folderColumns
+            let x = restingOrigin.x + layout.horizontalPadding + CGFloat(col) * (layout.cellWidth + layout.colSpacing)
+            let y = restingOrigin.y + layout.topPadding + CGFloat(row) * (layout.cellHeight + layout.rowSpacing)
+            frames["app:\(app.id)"] = CGRect(x: x, y: y, width: layout.cellWidth, height: layout.cellHeight)
+        }
+
         dragCoordinator.updateTileFrames(
             orderedIds: pageSlice.map { "app:\($0.id)" },
-            frames: tileFrames,
-            baseIndexOffset: start
+            frames: frames,
+            baseIndexOffset: start,
+            folderItemsPerPage: itemsPerPage
         )
     }
 }

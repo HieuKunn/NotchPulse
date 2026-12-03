@@ -37,6 +37,7 @@ class NotchPulseViewModel: NSObject, ObservableObject {
     
     @Published var hideOnClosed: Bool = false
     @Published var isHoverRevealed: Bool = false
+    private var postFullscreenSizeRefreshTask: Task<Void, Never>?
 
     @Published var isBatteryPopoverActive: Bool = false
     @Published var isShelfPinned: Bool = false
@@ -60,6 +61,8 @@ class NotchPulseViewModel: NSObject, ObservableObject {
     }
 
     func destroy() {
+        postFullscreenSizeRefreshTask?.cancel()
+        postFullscreenSizeRefreshTask = nil
         cancellables.forEach { $0.cancel() }
         cancellables.removeAll()
     }
@@ -120,18 +123,48 @@ class NotchPulseViewModel: NSObject, ObservableObject {
                 }
                 return enabled && isFullscreen
             }
-            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] shouldHide in
-                withAnimation(.smooth) {
-                    self?.hideOnClosed = shouldHide
+                guard let self else { return }
+                let wasHidden = self.hideOnClosed
+                guard wasHidden != shouldHide || (shouldHide && (self.isHoverRevealed || self.notchState == .open)) else {
+                    return
+                }
+                self.postFullscreenSizeRefreshTask?.cancel()
+                self.postFullscreenSizeRefreshTask = nil
+
+                withAnimation(Self.notchSpring) {
+                    self.hideOnClosed = shouldHide
                     if shouldHide {
-                        self?.isHoverRevealed = false
-                        if self?.notchState == .open {
-                            self?.close(force: true)
+                        self.isHoverRevealed = false
+                        if self.notchState == .open {
+                            self.close(force: true)
                         }
                     } else {
-                        self?.isHoverRevealed = false
+                        self.isHoverRevealed = false
+                        if self.notchState == .closed {
+                            let updatedClosed = getClosedNotchSize(screenUUID: self.screenUUID)
+                            self.closedNotchSize = updatedClosed
+                            self.notchSize = updatedClosed
+                        }
+                    }
+                }
+
+                if wasHidden && !shouldHide {
+                    (NSApp.delegate as? AppDelegate)?.ensureNotchWindowVisible(forScreenUUID: self.screenUUID)
+                    self.postFullscreenSizeRefreshTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(300))
+                        guard let self, !Task.isCancelled, !self.hideOnClosed else { return }
+                        if self.notchState == .closed {
+                            let refreshed = getClosedNotchSize(screenUUID: self.screenUUID)
+                            if refreshed != self.closedNotchSize {
+                                withAnimation(Self.notchSpring) {
+                                    self.closedNotchSize = refreshed
+                                    self.notchSize = refreshed
+                                }
+                            }
+                        }
+                        (NSApp.delegate as? AppDelegate)?.ensureNotchWindowVisible(forScreenUUID: self.screenUUID)
                     }
                 }
             }
@@ -151,6 +184,7 @@ class NotchPulseViewModel: NSObject, ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self = self else { return }
+                FullscreenMediaDetector.shared.reevaluate()
                 let isFullscreen = self.detector.fullscreenStatus[self.screenUUID ?? ""] ?? false
                 let enabled = Defaults[.hideNotchOption] != .never
                 withAnimation(.smooth) {

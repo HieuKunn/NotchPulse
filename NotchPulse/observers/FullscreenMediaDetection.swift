@@ -28,61 +28,139 @@ public actor FullScreenMonitor {
     // MARK: - Properties
     private var fullscreenSpaces: [SpaceInfo] = []
     private var spaceChangesContinuation: AsyncStream<[SpaceInfo]>.Continuation?
-    private nonisolated(unsafe) var observerTokens: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var workspaceObserverTokens: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var defaultCenterObserverTokens: [NSObjectProtocol] = []
+    private var settleRefreshTask: Task<Void, Never>?
+    private var fullscreenWatchdogTask: Task<Void, Never>?
     
     // MARK: - Initialization
     private init() {
-        fullscreenSpaces = Self.detectSpaces()
+        let initialSpaces = Self.detectSpaces()
+        fullscreenSpaces = initialSpaces
         setupObservers()
+        if !initialSpaces.isEmpty {
+            Task { [weak self] in
+                await self?.syncFullscreenWatchdog()
+            }
+        }
     }
     
     deinit {
+        settleRefreshTask?.cancel()
+        fullscreenWatchdogTask?.cancel()
         spaceChangesContinuation?.finish()
         removeObservers()
     }
     
     // MARK: - Private Methods
     private nonisolated func setupObservers() {
-        let center = NSWorkspace.shared.notificationCenter
-        
-        let spaceChangeToken = center.addObserver(
-            forName: NSWorkspace.activeSpaceDidChangeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { [weak self] in
-                await self?.updateSpaceInformation()
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let workspaceNotifications: [NSNotification.Name] = [
+            NSWorkspace.activeSpaceDidChangeNotification,
+            NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.didDeactivateApplicationNotification,
+            NSWorkspace.didTerminateApplicationNotification,
+            NSWorkspace.didHideApplicationNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification,
+            NSWorkspace.didWakeNotification
+        ]
+
+        workspaceObserverTokens = workspaceNotifications.map { name in
+            workspaceCenter.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { [weak self] in
+                    await self?.scheduleSpaceRefresh()
+                }
             }
         }
-        
-        let screenChangeToken = center.addObserver(
+
+        let screenChangeToken = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { [weak self] in
-                await self?.updateSpaceInformation()
+                await self?.scheduleSpaceRefresh()
             }
         }
-        
-        observerTokens = [spaceChangeToken, screenChangeToken]
+
+        defaultCenterObserverTokens = [screenChangeToken]
     }
     
     private nonisolated func removeObservers() {
-        let center = NSWorkspace.shared.notificationCenter
-        for token in observerTokens {
-            center.removeObserver(token)
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for token in workspaceObserverTokens {
+            workspaceCenter.removeObserver(token)
         }
-        observerTokens.removeAll()
+        workspaceObserverTokens.removeAll()
+
+        for token in defaultCenterObserverTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        defaultCenterObserverTokens.removeAll()
+    }
+
+    public func refreshNow() {
+        scheduleSpaceRefresh()
+    }
+
+    private func scheduleSpaceRefresh() {
+        updateSpaceInformation()
+        settleRefreshTask?.cancel()
+        settleRefreshTask = Task { [weak self] in
+            let delaysMs: [UInt64] = [180, 320, 500] // 180ms, 500ms, 1000ms cumulative
+            for delay in delaysMs {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard let self, !Task.isCancelled else { return }
+                await self.updateSpaceInformation()
+            }
+        }
     }
     
     private func updateSpaceInformation() {
-        let newSpaces = Self.detectSpaces()
-        let newFullscreenSpaces = newSpaces
+        let newFullscreenSpaces = Self.detectSpaces()
         
         if fullscreenSpaces != newFullscreenSpaces {
             fullscreenSpaces = newFullscreenSpaces
             spaceChangesContinuation?.yield(newFullscreenSpaces)
+        }
+        syncFullscreenWatchdog()
+    }
+
+    private func syncFullscreenWatchdog() {
+        if !fullscreenSpaces.isEmpty {
+            guard fullscreenWatchdogTask == nil else { return }
+            fullscreenWatchdogTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(600))
+                    guard let self, !Task.isCancelled else { return }
+                    await self.updateSpaceInformation()
+                    if await self.fullscreenSpaces.isEmpty {
+                        return
+                    }
+                }
+            }
+        } else {
+            fullscreenWatchdogTask?.cancel()
+            fullscreenWatchdogTask = nil
+        }
+    }
+
+    private nonisolated static func activeDisplayUUIDs() -> [String] {
+        var displayCount: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else {
+            return []
+        }
+        var displayIDs = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+        guard CGGetActiveDisplayList(displayCount, &displayIDs, &displayCount) == .success else {
+            return []
+        }
+        return displayIDs.prefix(Int(displayCount)).compactMap { displayID in
+            guard let uuid = CGDisplayCreateUUIDFromDisplayID(displayID) else { return nil }
+            return CFUUIDCreateString(nil, uuid.takeRetainedValue()) as String
         }
     }
 
@@ -101,18 +179,21 @@ public actor FullScreenMonitor {
             }
             
             let activeSpaceID = currentSpaceDict["ManagedSpaceID"] as? Int ?? -1
-            
-            guard let activeSpace = spacesList.first(where: { ($0["ManagedSpaceID"] as? Int) == activeSpaceID }) else {
-                continue
-            }
+            let activeSpace = spacesList.first(where: { ($0["ManagedSpaceID"] as? Int) == activeSpaceID }) ?? currentSpaceDict
             
             let tileLayoutManager = activeSpace["TileLayoutManager"] as? [String: Any]
-            let isFullScreen = tileLayoutManager != nil
+            let spaceType = (activeSpace["type"] as? Int) ?? (currentSpaceDict["type"] as? Int)
+            let isFullScreen: Bool
+            if let spaceType {
+                isFullScreen = (spaceType == 4)
+            } else {
+                isFullScreen = (tileLayoutManager != nil)
+            }
             
             if isFullScreen {
                 var runningApps: [String] = []
                 
-                if let pidVal = activeSpace["pid"] as? Int32,
+                if let pidVal = (activeSpace["pid"] as? Int32) ?? (currentSpaceDict["pid"] as? Int32),
                    let app = NSRunningApplication(processIdentifier: pidVal),
                    let bundleID = app.bundleIdentifier {
                     runningApps.append(bundleID)
@@ -130,12 +211,22 @@ public actor FullScreenMonitor {
                     }
                 }
                 
-                let space = SpaceInfo(
-                    runningApps: runningApps,
-                    screenUUID: displayID
-                )
-                
-                newSpaces.append(space)
+                if displayID == "Main" {
+                    let resolvedUUIDs = activeDisplayUUIDs()
+                    if resolvedUUIDs.isEmpty {
+                        newSpaces.append(SpaceInfo(runningApps: runningApps, screenUUID: displayID))
+                    } else {
+                        for uuid in resolvedUUIDs {
+                            newSpaces.append(SpaceInfo(runningApps: runningApps, screenUUID: uuid))
+                        }
+                    }
+                } else {
+                    let space = SpaceInfo(
+                        runningApps: runningApps,
+                        screenUUID: displayID
+                    )
+                    newSpaces.append(space)
+                }
             }
         }
         
@@ -222,6 +313,24 @@ final class FullscreenMediaDetector: ObservableObject {
                 self.updateStatus(with: self.lastSpaces)
             }
             .store(in: &cancellables)
+
+        MusicManager.shared.$bundleIdentifier
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self = self else { return }
+                self.updateStatus(with: self.lastSpaces)
+            }
+            .store(in: &cancellables)
+
+        MusicManager.shared.$isPlaying
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self = self else { return }
+                self.updateStatus(with: self.lastSpaces)
+            }
+            .store(in: &cancellables)
     }
     
     private func updateStatus(with spaces: [FullScreenMonitor.SpaceInfo]) {
@@ -246,11 +355,16 @@ final class FullscreenMediaDetector: ObservableObject {
             }
         }
         
-        self.fullscreenStatus = newStatus
+        if self.fullscreenStatus != newStatus {
+            self.fullscreenStatus = newStatus
+        }
     }
 
     func reevaluate() {
         self.updateStatus(with: self.lastSpaces)
+        Task {
+            await FullScreenMonitor.shared.refreshNow()
+        }
     }
 }
 

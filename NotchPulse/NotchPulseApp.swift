@@ -1063,12 +1063,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         DeviceHardwareInfo.deviceHasPhysicalNotch
     }
 
+    @MainActor func ensureNotchWindowVisible(forScreenUUID uuid: String?) {
+        guard !isScreenLocked else { return }
+        let targetWindow: NSWindow?
+        if Defaults[.showOnAllDisplays] {
+            targetWindow = uuid.flatMap { windows[$0] }
+        } else {
+            targetWindow = window
+        }
+        guard let targetWindow else { return }
+        targetWindow.alphaValue = 1
+        targetWindow.orderFrontRegardless()
+    }
+
     @MainActor func screenConfigurationDidChange() {
         NSScreenUUIDCache.shared.rebuildCache()
         NotchPulseCameraDeviceCatalog.invalidateTargetScreenCache()
         previousScreens = NSScreen.screens
 
         adjustWindowPosition(changeAlpha: false)
+        FullscreenMediaDetector.shared.reevaluate()
         setupDetectors()
     }
 

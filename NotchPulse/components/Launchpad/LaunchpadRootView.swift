@@ -366,7 +366,8 @@ struct LaunchpadRootView: View {
             ZStack {
                 backdropLayer(size: size)
 
-                let isFolderVisuallyOpen = manager.activeFolderId != nil && !dragCoordinator.isFolderHiddenForExtraction
+                let isFolderVisuallyOpen = dragCoordinator.springLoadedFolderId != nil
+                    || (manager.activeFolderId != nil && !dragCoordinator.isFolderHiddenForExtraction)
 
                 VStack(spacing: 0) {
                     topSearchAndControlsBar
@@ -401,11 +402,15 @@ struct LaunchpadRootView: View {
                 .opacity(isFolderVisuallyOpen ? 0.42 : 1.0)
 
                 if let activeFolder = manager.activeFolder {
+                    let isActiveFolderSuppressed = dragCoordinator.isFolderHiddenForExtraction
+                        && dragCoordinator.springLoadedFolderId != activeFolder.id
+
                     LaunchpadFolderOverlayView(
                         folder: activeFolder,
                         iconSize: metrics.fittedIconSize,
                         showLabels: showLabels,
                         canvasSize: size,
+                        isHiddenGestureHost: isActiveFolderSuppressed,
                         onOpenApp: { manager.launchApp($0) },
                         onRequestTrash: { appPendingTrash = $0 },
                         onDismiss: {
@@ -417,9 +422,32 @@ struct LaunchpadRootView: View {
                         dragCoordinator: dragCoordinator,
                         windowController: windowController
                     )
-                    .opacity(dragCoordinator.isFolderHiddenForExtraction ? 0 : 1)
-                    .allowsHitTesting(!dragCoordinator.isFolderHiddenForExtraction)
+                    .id(activeFolder.id)
+                    .opacity(isActiveFolderSuppressed ? 0 : 1)
+                    .allowsHitTesting(!isActiveFolderSuppressed)
                     .zIndex(20)
+                }
+
+                if let springFolderId = dragCoordinator.springLoadedFolderId,
+                   springFolderId != manager.activeFolderId,
+                   let springFolder = manager.folder(withId: springFolderId) {
+                    LaunchpadFolderOverlayView(
+                        folder: springFolder,
+                        iconSize: metrics.fittedIconSize,
+                        showLabels: showLabels,
+                        canvasSize: size,
+                        isHiddenGestureHost: false,
+                        onOpenApp: { manager.launchApp($0) },
+                        onRequestTrash: { appPendingTrash = $0 },
+                        onDismiss: {
+                            dragCoordinator.cancelDrag(manager: manager)
+                        },
+                        manager: manager,
+                        dragCoordinator: dragCoordinator,
+                        windowController: windowController
+                    )
+                    .id(springFolder.id)
+                    .zIndex(25)
                 }
 
                 if let draggedNode = dragCoordinator.activeNode {
@@ -459,6 +487,9 @@ struct LaunchpadRootView: View {
                     loadWallpaperIfNeeded()
                     triggerOpenZoomIfNeeded()
                 } else {
+                    if dragCoordinator.isDragging {
+                        dragCoordinator.cancelDrag(manager: manager)
+                    }
                     if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                         withAnimation(.easeIn(duration: 0.14)) {
                             zoomScale = 1.05
@@ -645,7 +676,12 @@ struct LaunchpadRootView: View {
             ) {
                 HStack(spacing: 0) {
                     ForEach(Array(manager.pages.enumerated()), id: \.element.id) { pageIndex, page in
-                        if abs(pageIndex - manager.currentPageIndex) <= 1 {
+                        let containsActiveDraggedNode = dragCoordinator.isDragging
+                            && dragCoordinator.sourceFolderId == nil
+                            && (dragCoordinator.activeNode.map { active in
+                                page.nodes.contains(where: { $0.id == active.id })
+                            } ?? false)
+                        if abs(pageIndex - manager.currentPageIndex) <= 1 || containsActiveDraggedNode {
                             LaunchpadPageGridView(
                                 page: page,
                                 isCurrentPage: pageIndex == manager.currentPageIndex,
@@ -893,13 +929,16 @@ private struct LaunchpadPageGridView: View {
     }
 
     private var isLayoutFrozen: Bool {
-        dragCoordinator.isDragging || (manager.activeFolderId != nil && !dragCoordinator.isFolderHiddenForExtraction)
+        dragCoordinator.isDragging
+            || dragCoordinator.springLoadedFolderId != nil
+            || (manager.activeFolderId != nil && !dragCoordinator.isFolderHiddenForExtraction)
     }
 
     private var displayNodes: [LaunchpadNode] {
         guard dragCoordinator.isDragging,
               isCurrentPage,
               dragCoordinator.mergeTargetNodeId == nil,
+              dragCoordinator.springLoadedFolderId == nil,
               (manager.activeFolderId == nil || dragCoordinator.isFolderHiddenForExtraction),
               let activeNode = dragCoordinator.activeNode
         else {
@@ -986,6 +1025,12 @@ private struct LaunchpadPageGridView: View {
         }
         .onChange(of: dragCoordinator.isFolderHiddenForExtraction) { _, hidden in
             if hidden && isCurrentPage {
+                syncTileFrames()
+                dragCoordinator.updateDrag(at: dragCoordinator.cursor.location, manager: manager)
+            }
+        }
+        .onChange(of: dragCoordinator.springLoadedFolderId) { _, springFolderId in
+            if springFolderId == nil && dragCoordinator.isDragging && isCurrentPage {
                 syncTileFrames()
                 dragCoordinator.updateDrag(at: dragCoordinator.cursor.location, manager: manager)
             }

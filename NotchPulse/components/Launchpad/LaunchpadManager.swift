@@ -180,9 +180,13 @@ final class LaunchpadManager: ObservableObject {
 
     var activeFolder: LaunchpadFolderItem? {
         guard let activeFolderId else { return nil }
+        return folder(withId: activeFolderId)
+    }
+
+    func folder(withId folderId: UUID) -> LaunchpadFolderItem? {
         for page in pages {
             for node in page.nodes {
-                if case .folder(let folder) = node, folder.id == activeFolderId {
+                if case .folder(let folder) = node, folder.id == folderId {
                     return folder
                 }
             }
@@ -190,9 +194,15 @@ final class LaunchpadManager: ObservableObject {
         return nil
     }
 
+    func folderPageCount(for folderId: UUID, extraItems: Int = 0) -> Int {
+        guard let folder = folder(withId: folderId) else { return 0 }
+        let total = max(0, folder.items.count + extraItems)
+        return max(1, Int(ceil(Double(total) / Double(Self.folderItemsPerPage))))
+    }
+
     func activeFolderPageCount() -> Int {
-        guard let folder = activeFolder else { return 0 }
-        return max(1, Int(ceil(Double(folder.items.count) / Double(Self.folderItemsPerPage))))
+        guard let activeFolderId else { return 0 }
+        return folderPageCount(for: activeFolderId)
     }
 
     func clampActiveFolderPageIndex() {
@@ -536,6 +546,98 @@ final class LaunchpadManager: ObservableObject {
         if let preservedIdx = pages.firstIndex(where: { $0.id == stayingPageId }) {
             currentPageIndex = preservedIdx
         }
+    }
+
+    func insertApp(_ appId: String, intoFolder folderId: UUID, at targetIndex: Int?) {
+        let appNodeId = "app:\(appId)"
+        let folderNodeId = "folder:\(folderId.uuidString)"
+        guard let source = locateNode(nodeId: appNodeId),
+              case .app(let draggedApp) = pages[source.pageIndex].nodes[source.nodeIndex],
+              locateNode(nodeId: folderNodeId) != nil
+        else { return }
+
+        var workingPages = pages
+        workingPages[source.pageIndex].nodes.remove(at: source.nodeIndex)
+
+        var targetFolderLoc: (pageIndex: Int, nodeIndex: Int)?
+        for (pIdx, page) in workingPages.enumerated() {
+            if let nIdx = page.nodes.firstIndex(where: { $0.id == folderNodeId }) {
+                targetFolderLoc = (pIdx, nIdx)
+                break
+            }
+        }
+        guard let folderLoc = targetFolderLoc,
+              case .folder(var targetFolder) = workingPages[folderLoc.pageIndex].nodes[folderLoc.nodeIndex]
+        else { return }
+
+        let stayingPageId = workingPages[folderLoc.pageIndex].id
+        targetFolder.items.removeAll { $0.id == draggedApp.id }
+        let clamped = targetIndex.map { max(0, min($0, targetFolder.items.count)) } ?? targetFolder.items.count
+        targetFolder.items.insert(draggedApp, at: clamped)
+        workingPages[folderLoc.pageIndex].nodes[folderLoc.nodeIndex] = .folder(targetFolder)
+
+        pages = workingPages
+        pruneEmptyPages()
+        if let preservedIdx = pages.firstIndex(where: { $0.id == stayingPageId }) {
+            currentPageIndex = preservedIdx
+        }
+        activeFolderId = folderId
+        activeFolderPageIndex = clamped / Self.folderItemsPerPage
+    }
+
+    func moveApp(_ appId: String, fromFolder sourceFolderId: UUID, intoFolder targetFolderId: UUID, at targetIndex: Int?) {
+        if sourceFolderId == targetFolderId {
+            reorderApp(appId, insideFolder: sourceFolderId, toIndex: targetIndex ?? 0)
+            activeFolderId = targetFolderId
+            if let folder = folder(withId: targetFolderId),
+               let idx = folder.items.firstIndex(where: { $0.id == appId }) {
+                activeFolderPageIndex = idx / Self.folderItemsPerPage
+            }
+            return
+        }
+
+        let sourceNodeId = "folder:\(sourceFolderId.uuidString)"
+        let targetNodeId = "folder:\(targetFolderId.uuidString)"
+        guard let sourceLoc = locateNode(nodeId: sourceNodeId),
+              case .folder(var sourceFolder) = pages[sourceLoc.pageIndex].nodes[sourceLoc.nodeIndex],
+              let appIdx = sourceFolder.items.firstIndex(where: { $0.id == appId }),
+              locateNode(nodeId: targetNodeId) != nil
+        else { return }
+
+        let extractedApp = sourceFolder.items.remove(at: appIdx)
+        var workingPages = pages
+        if sourceFolder.items.isEmpty {
+            workingPages[sourceLoc.pageIndex].nodes.remove(at: sourceLoc.nodeIndex)
+        } else if sourceFolder.items.count == 1 {
+            workingPages[sourceLoc.pageIndex].nodes[sourceLoc.nodeIndex] = .app(sourceFolder.items[0])
+        } else {
+            workingPages[sourceLoc.pageIndex].nodes[sourceLoc.nodeIndex] = .folder(sourceFolder)
+        }
+
+        var resolvedTargetLoc: (pageIndex: Int, nodeIndex: Int)?
+        for (pIdx, page) in workingPages.enumerated() {
+            if let nIdx = page.nodes.firstIndex(where: { $0.id == targetNodeId }) {
+                resolvedTargetLoc = (pIdx, nIdx)
+                break
+            }
+        }
+        guard let targetLoc = resolvedTargetLoc,
+              case .folder(var targetFolder) = workingPages[targetLoc.pageIndex].nodes[targetLoc.nodeIndex]
+        else { return }
+
+        let stayingPageId = workingPages[targetLoc.pageIndex].id
+        targetFolder.items.removeAll { $0.id == extractedApp.id }
+        let clamped = targetIndex.map { max(0, min($0, targetFolder.items.count)) } ?? targetFolder.items.count
+        targetFolder.items.insert(extractedApp, at: clamped)
+        workingPages[targetLoc.pageIndex].nodes[targetLoc.nodeIndex] = .folder(targetFolder)
+
+        pages = workingPages
+        pruneEmptyPages()
+        if let preservedIdx = pages.firstIndex(where: { $0.id == stayingPageId }) {
+            currentPageIndex = preservedIdx
+        }
+        activeFolderId = targetFolderId
+        activeFolderPageIndex = clamped / Self.folderItemsPerPage
     }
 
     func reorderApp(_ appId: String, insideFolder folderId: UUID, toIndex targetIndex: Int) {
