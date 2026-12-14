@@ -138,12 +138,33 @@ final class BrightnessManager: ObservableObject {
 
 	static func saveBrightness(_ value: Float, for displayID: CGDirectDisplayID) {
 		var dict = Defaults[.savedDisplayBrightness]
-		guard let primaryKey = persistentKeys(for: displayID).first else { return }
+		let keys = persistentKeys(for: displayID)
+		guard let primaryKey = keys.first else { return }
 		dict[primaryKey] = Double(value)
+		// Remove or sync secondary fallback keys so stale 0 values never poison wake restoration
+		for secondaryKey in keys.dropFirst() where dict[secondaryKey] != nil {
+			dict.removeValue(forKey: secondaryKey)
+		}
 		Defaults[.savedDisplayBrightness] = dict
 	}
 
+	private static func sanitizeCorruptZeroFallbackKeys() {
+		var dict = Defaults[.savedDisplayBrightness]
+		var changed = false
+		for (key, val) in dict {
+			let isFallbackKey = key.hasPrefix("id_") || key.hasPrefix("name_") || key.hasPrefix("display_")
+			if isFallbackKey && val <= 0.001 {
+				dict.removeValue(forKey: key)
+				changed = true
+			}
+		}
+		if changed {
+			Defaults[.savedDisplayBrightness] = dict
+		}
+	}
+
 	private init() {
+		Self.sanitizeCorruptZeroFallbackKeys()
 		updateDisplayInfo()
 		let displays = availableDisplays()
 		let initial = displays.first(where: { $0.isBuiltin }) ?? displays.first ?? detectedDisplay()
@@ -160,7 +181,7 @@ final class BrightnessManager: ObservableObject {
 
 		setupObservers()
 		refresh()
-		refreshAllDisplays(restoreSavedExternal: true)
+		refreshAllDisplays(restoreSavedExternal: false)
 	}
 
 	private func setupObservers() {
@@ -222,25 +243,7 @@ final class BrightnessManager: ObservableObject {
 						self.refresh()
 					}
 				}
-				self.refreshAllDisplays()
-
-				// 4. Khôi phục độ sáng phần cứng thật cho các màn hình ngoài:
-				// Sau khi ngủ/standby, chip scaler thường tự reset về 50% hoặc 70%.
-				// Gửi lệnh ghi DDC đợt 1 (1.5s sau wake).
-				for d in displays where !d.isBuiltin && !d.isSidecarOrVirtual {
-					if let saved = Self.savedBrightness(for: d.id) {
-						self.dispatchHardwareWrite(for: d.id, value: saved)
-					}
-				}
-
-				// Gửi lệnh ghi DDC đợt 2 (3.0s sau wake) để đảm bảo scaler đã hoàn tất handshake video
-				try? await Task.sleep(nanoseconds: 1_500_000_000)
-				guard !Task.isCancelled else { return }
-				for d in displays where !d.isBuiltin && !d.isSidecarOrVirtual {
-					if let saved = Self.savedBrightness(for: d.id) {
-						self.dispatchHardwareWrite(for: d.id, value: saved)
-					}
-				}
+				self.refreshAllDisplays(restoreSavedExternal: false)
 			}
 		}
 	}
@@ -271,14 +274,7 @@ final class BrightnessManager: ObservableObject {
 						self.refresh()
 					}
 				}
-				self.refreshAllDisplays()
-
-				// Khôi phục độ sáng cho màn hình ngoài vừa cắm vào
-				for d in displays where !d.isBuiltin && !d.isSidecarOrVirtual {
-					if let saved = Self.savedBrightness(for: d.id) {
-						self.dispatchHardwareWrite(for: d.id, value: saved)
-					}
-				}
+				self.refreshAllDisplays(restoreSavedExternal: false)
 			}
 		}
 	}
@@ -307,23 +303,25 @@ final class BrightnessManager: ObservableObject {
 			for d in displays {
 				if (CGDisplayIsBuiltin(d.id) != 0 || CGDisplayVendorNumber(d.id) == 0x0610) && DisplayServicesBridge.canChangeBrightness(d.id),
 				   let val = DisplayServicesBridge.getBrightness(d.id) {
+					DisplayShadeManager.shared.removeShade(for: d.id)
 					displayBrightnessCache[d.id] = val
 					Self.saveBrightness(val, for: d.id)
 				} else if d.isSidecarOrVirtual {
-					// Sidecar / Virtual display: giữ giá trị đã lưu hoặc mặc định 0.8
-					let val = Self.savedBrightness(for: d.id) ?? displayBrightnessCache[d.id] ?? 0.8
+					DisplayShadeManager.shared.removeShade(for: d.id)
+					let rawSaved = Self.savedBrightness(for: d.id)
+					let val = (rawSaved != nil && rawSaved! > 0.02) ? rawSaved! : (displayBrightnessCache[d.id] ?? 1.0)
 					displayBrightnessCache[d.id] = val
-					DisplayShadeManager.shared.setBrightness(val, for: d.id)
 				} else {
+					DisplayShadeManager.shared.removeShade(for: d.id)
 					// Màn hình ngoài vật lý:
 					// Luôn ưu tiên giá trị người dùng đã lưu làm chuẩn (tránh đọc DDC lúc wake/cắm lại làm ghi đè mất độ sáng cũ).
-					if let saved = Self.savedBrightness(for: d.id) {
+					if let saved = Self.savedBrightness(for: d.id), saved > 0.01 {
 						displayBrightnessCache[d.id] = saved
 						if restoreSavedExternal {
 							self.dispatchHardwareWrite(for: d.id, value: saved)
 						}
-					} else if let val = await client.currentDisplayBrightness(for: d.id) {
-						// Chỉ đọc phần cứng để khởi tạo lần đầu khi chưa có giá trị lưu
+					} else if let val = await client.currentDisplayBrightness(for: d.id), val > 0.01 {
+						// Chỉ đọc phần cứng để khởi tạo lần đầu khi chưa có giá trị lưu hợp lệ
 						displayBrightnessCache[d.id] = val
 						Self.saveBrightness(val, for: d.id)
 					}
@@ -362,9 +360,9 @@ final class BrightnessManager: ObservableObject {
 			if let isVirtualInt = dict["kCGDisplayIsVirtualDevice"] as? Int, isVirtualInt != 0 { return true }
 		}
 
-		if CGDisplayVendorNumber(displayID) == 0 && CGDisplayModelNumber(displayID) == 0 {
-			return true
-		}
+		// Do NOT treat transient vendor == 0 && model == 0 as virtual: external monitors can briefly
+		// report 0/0 during DisplayPort/HDMI EDID wake handshakes, which would otherwise trigger
+		// a black DisplayShadeManager window over the lock screen.
 		return false
 	}
 
@@ -556,17 +554,12 @@ final class BrightnessManager: ObservableObject {
 			return
 		}
 
-		// 2. Màn hình ngoài vật lý (HKC, Dell, LG...):
-		// ⚠️ BẮT BUỘC 100% dùng dispatchHardwareWrite để gửi DDC/CI phần cứng thật, KHÔNG dùng shadow!
+		// 2. Màn hình ngoài vật lý: chỉ ghi DDC phần cứng khi người dùng chủ động chỉnh độ sáng.
+		// Tuyệt đối không tạo lớp phủ đen (DisplayShadeManager) lên bất kỳ màn hình nào.
+		DisplayShadeManager.shared.removeShade(for: displayID)
 		let isVirtual = isDisplaySidecarOrVirtual(displayID)
 		if !isVirtual {
-			// Đảm bảo không còn bất kỳ window shade overlay nào trên màn hình vật lý
-			DisplayShadeManager.shared.removeShade(for: displayID)
 			dispatchHardwareWrite(for: displayID, value: clamped)
-		} else {
-			// 3. Màn hình Sidecar (iPad), AirPlay hoặc màn hình ảo KHÔNG có chip DDC:
-			// Áp dụng Software Dimming (Black Window Shade Overlay)
-			DisplayShadeManager.shared.setBrightness(clamped, for: displayID)
 		}
 	}
 

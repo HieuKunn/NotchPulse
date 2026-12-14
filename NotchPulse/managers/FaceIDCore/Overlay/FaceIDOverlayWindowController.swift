@@ -49,24 +49,9 @@ final class FaceIDOverlayWindowController {
         reposition(window)
         window.orderFrontRegardless()
 
-        lockReassertionTask?.cancel()
         if NotchPulseLockMonitor.isScreenActuallyLocked(), let skyLight = FaceIDOverlaySkyLight.shared {
             skyLight.delegate(window)
             isSkyLightDelegated = true
-            window.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()) + 5)
-
-            // Progressively re-assert visibility as WindowServer transitions into lock screen space
-            lockReassertionTask = Task { @MainActor [weak self, weak window] in
-                for delayMs in [150, 350, 650] {
-                    try? await Task.sleep(for: .milliseconds(delayMs))
-                    guard let self, let window, !Task.isCancelled,
-                          self.isVisible,
-                          NotchPulseLockMonitor.isScreenActuallyLocked() else { break }
-                    self.reposition(window)
-                    window.orderFrontRegardless()
-                    skyLight.delegate(window)
-                }
-            }
         }
         updateCursorPolling()
     }
@@ -146,8 +131,10 @@ final class FaceIDOverlayWindowController {
             return
         }
 
-        guard let rect = interactiveContentRect, let hostView = window.contentView else {
-            window.ignoresMouseEvents = true
+        // Match Glance: on the lock screen (SkyLight-delegated, when not under fullscreen media),
+        // keep whole-window hover responsiveness so hover-to-activate and hover-to-retry never regress.
+        guard !isSkyLightDelegated, let rect = interactiveContentRect, let hostView = window.contentView else {
+            window.ignoresMouseEvents = false
             return
         }
 

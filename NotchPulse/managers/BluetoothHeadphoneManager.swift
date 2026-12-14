@@ -58,18 +58,9 @@ final class BluetoothHeadphoneManager: NSObject {
         // Reset stale profiler cache on fresh device connection
         Self.cachedProfilerData = nil
         
-        // Only trigger if device is audio / headphones
-        let minor = device.deviceClassMinor
-        let major = device.deviceClassMajor
-        // Audio major class is 4 (Audio/Video), minor 1 (Wearable Headset), 2 (Handsfree), 6 (Headphones)
-        let lower = name.lowercased()
-        let isAudio = major == 4 || minor == 1 || minor == 2 || minor == 6
-            || lower.contains("airpod") || lower.contains("bud") || lower.contains("headphone")
-            || lower.contains("headset") || lower.contains("beat") || lower.contains("bose")
-            || lower.contains("sony") || lower.contains("jbl") || lower.contains("sennheiser")
-            || lower.contains("marshall") || lower.contains("audio") || lower.contains("speaker")
-            || lower.contains("airplus")
-        
+        // Automatically detect ANY Bluetooth audio device using standard Bluetooth SIG Class of Device & SDP Audio Profiles
+        // (never misclassifies Bluetooth mice/gamepads where minor==1/2 under major==5, and works for every brand/custom device name).
+        let isAudio = Self.isBluetoothAudioDevice(device)
         guard isAudio else { return }
 
         // Debounce if same device triggered within 3 seconds
@@ -83,6 +74,29 @@ final class BluetoothHeadphoneManager: NSObject {
         Task {
             await self.checkAndDisplayBatteryHUD(forDeviceNamed: name, address: address)
         }
+    }
+
+    /// Evaluates Bluetooth SIG Class of Device (Major Device Class, Audio Service Class bit)
+    /// and SDP Service UUIDs (A2DP Audio Sink `0x110B`, Headset `0x1108`, Handsfree `0x111E`)
+    /// so every Bluetooth headphone, earbud, or speaker is detected automatically regardless of brand or user-renamed title.
+    private static func isBluetoothAudioDevice(_ device: IOBluetoothDevice) -> Bool {
+        if Int(device.deviceClassMajor) == kBluetoothDeviceClassMajorAudio {
+            return true
+        }
+        if (Int(device.serviceClassMajor) & kBluetoothServiceClassMajorAudio) != 0 {
+            return true
+        }
+        if device.isHandsFreeDevice || device.isHandsFreeAudioGateway {
+            return true
+        }
+        let audioSDPUUID16s: [BluetoothSDPUUID16] = [0x110B, 0x1108, 0x111E, 0x110D]
+        for uuid16 in audioSDPUUID16s {
+            if let sdpUUID = IOBluetoothSDPUUID(uuid16: uuid16),
+               device.getServiceRecord(for: sdpUUID) != nil {
+                return true
+            }
+        }
+        return false
     }
 
     private func setupCoreAudioOutputListener() {
@@ -142,9 +156,9 @@ final class BluetoothHeadphoneManager: NSObject {
         ) == noErr {
             // kAudioDeviceTransportTypeBluetooth = 0x626c7565 ('blue'), kAudioDeviceTransportTypeBluetoothLE = 0x626c6520 ('ble ')
             if transportType == 0x626c7565 || transportType == 0x626c6520 {
-                // Get device name
-                var nameCF: CFString = "" as CFString
-                var nameSize = UInt32(MemoryLayout<CFString>.size)
+                // Get device name safely via Unmanaged<CFString> (+1 retained per CoreAudio contract)
+                var nameUnmanaged: Unmanaged<CFString>?
+                var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
                 var nameAddress = AudioObjectPropertyAddress(
                     mSelector: kAudioObjectPropertyName,
                     mScope: kAudioObjectPropertyScopeGlobal,
@@ -156,9 +170,9 @@ final class BluetoothHeadphoneManager: NSObject {
                     0,
                     nil,
                     &nameSize,
-                    &nameCF
-                ) == noErr {
-                    let deviceName = nameCF as String
+                    &nameUnmanaged
+                ) == noErr, let cfName = nameUnmanaged?.takeRetainedValue() {
+                    let deviceName = cfName as String
                     if Date().timeIntervalSince(self.lastTriggerTime) >= 3.0 {
                         self.lastTriggerTime = Date()
                         Self.cachedProfilerData = nil

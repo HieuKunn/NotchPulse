@@ -1063,24 +1063,26 @@ struct LockScreenMediaBackdropView: View {
     
     var body: some View {
         GeometryReader { geo in
-            ZStack {
-                // Lớp nền đen sâu đề phòng khi ảnh đang load hoặc trong suốt
+        ZStack {
+            if musicManager.hasRealArtwork {
                 Color.black
                 
-                if musicManager.hasRealArtwork {
-                    // Lấy thẳng ảnh bài hát, phóng to vừa full màn hình và làm mờ
-                    Image(nsImage: musicManager.albumArt)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .scaleEffect(1.25) // Tránh viền hở khi blur ở 4 cạnh màn hình
-                        .blur(radius: 65, opaque: true)
-                        .overlay(
-                            // Lớp phủ đen trong suốt nhẹ để chữ và điều khiển luôn tương phản rõ nét
-                            Color.black.opacity(0.35)
-                        )
-                }
+                // Lấy thẳng ảnh bài hát, phóng to vừa full màn hình và làm mờ
+                Image(nsImage: musicManager.albumArt)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .scaleEffect(1.25) // Tránh viền hở khi blur ở 4 cạnh màn hình
+                    .blur(radius: 65, opaque: true)
+                    .overlay(
+                        // Lớp phủ đen trong suốt nhẹ để chữ và điều khiển luôn tương phản rõ nét
+                        Color.black.opacity(0.35)
+                    )
+            } else {
+                Rectangle()
+                    .fill(.regularMaterial)
             }
+        }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
             .animation(.easeInOut(duration: 0.5), value: musicManager.albumArt)

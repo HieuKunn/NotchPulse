@@ -166,6 +166,7 @@ final class DragDetector {
     }
 
     private func handleMouseDragged() {
+        guard !NotchPulseLockMonitor.isScreenActuallyLocked() else { return }
         let currentCount = dragPasteboard.changeCount
         let mouseLocation = NSEvent.mouseLocation
         var activeRegion = getActiveRegion()

@@ -192,9 +192,20 @@ class QuickShareService: ObservableObject {
         }
 
         if let serviceID {
+            // 1. Resolve extension or host bundle directly via LaunchServices (handles .appex inside any .app anywhere on disk!)
+            if let extOrAppURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: serviceID) {
+                let hostAppURL = Self.enclosingHostAppURL(for: extOrAppURL) ?? extOrAppURL
+                let appIcon = NSWorkspace.shared.icon(forFile: hostAppURL.path)
+                if let data = normalizedSquarePNGData(from: appIcon) {
+                    return data
+                }
+            }
+
+            // 2. Walk bundle-ID prefixes dynamically via LaunchServices
             for bundleID in candidateAppBundleIDs(forServiceID: serviceID) {
                 if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                    let appIcon = NSWorkspace.shared.icon(forFile: appURL.path)
+                    let hostAppURL = Self.enclosingHostAppURL(for: appURL) ?? appURL
+                    let appIcon = NSWorkspace.shared.icon(forFile: hostAppURL.path)
                     if let data = normalizedSquarePNGData(from: appIcon) {
                         return data
                     }
@@ -211,8 +222,9 @@ class QuickShareService: ObservableObject {
             return serviceData
         }
 
-        // Last-resort lookup by app display name when an extension uses an unrelated bundle ID prefix.
-        let searchDirectories = ["/Applications", "/System/Applications", "/System/Applications/Utilities"]
+        // 3. Dynamic application directory fallback (including ~/Applications and Setapp)
+        let homeApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
+        let searchDirectories = ["/Applications", "/Applications/Setapp", homeApps, "/System/Applications", "/System/Applications/Utilities"]
         for dir in searchDirectories {
             let candidateURL = URL(fileURLWithPath: dir).appendingPathComponent("\(service.title).app")
             if FileManager.default.fileExists(atPath: candidateURL.path) {
@@ -223,6 +235,20 @@ class QuickShareService: ObservableObject {
             }
         }
 
+        return nil
+    }
+
+    /// Walks upward from an embedded `.appex` / helper bundle URL to its enclosing `.app` bundle.
+    private static func enclosingHostAppURL(for bundleURL: URL) -> URL? {
+        var current = bundleURL.standardizedFileURL
+        while current.path != "/" && !current.lastPathComponent.isEmpty {
+            if current.pathExtension.lowercased() == "app" {
+                return current
+            }
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            current = parent
+        }
         return nil
     }
     

@@ -103,8 +103,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var dragExitDebounceTasks: [String: Task<Void, Never>] = [:]
     private var shelfDragAutoCloseTasks: [String: Task<Void, Never>] = [:]
     private var outsideClickMonitor: Any?
-    private(set) var faceIDCameraWindow: NSWindow?
-    private(set) var faceIDCameraVM: NotchPulseViewModel?
 
     func resetAllDropAndDragTargeting() {
         for vm in viewModels.values {
@@ -369,13 +367,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         windowScreenDidChangeObservers.forEach { NotificationCenter.default.removeObserver($0) }
         windowScreenDidChangeObservers.removeAll()
-
-        if let camWin = faceIDCameraWindow {
-            camWin.close()
-            NotchSpaceManager.shared.notchSpace.windows.remove(camWin)
-            faceIDCameraWindow = nil
-            faceIDCameraVM = nil
-        }
     }
 
     private func cleanupDragDetectors() {
@@ -688,16 +679,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         windowScreenDidChangeObservers.append(obs)
         return window
-    }
-
-    @MainActor
-    func updateFaceIDCameraWindow() {
-        if let window = faceIDCameraWindow {
-            window.close()
-            NotchSpaceManager.shared.notchSpace.windows.remove(window)
-            faceIDCameraWindow = nil
-            faceIDCameraVM = nil
-        }
     }
 
     @MainActor
@@ -1146,7 +1127,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 if let window = window {
                     window.alphaValue = 0
                 }
-                updateFaceIDCameraWindow()
                 return
             }
 
@@ -1167,8 +1147,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     vm.close()
                 }
             }
-
-            updateFaceIDCameraWindow()
         }
     }
 

@@ -45,7 +45,7 @@ class CalendarManager: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task {
+            Task { @MainActor [weak self] in
                 self?.lastFetchTime = nil
                 await self?.reloadCalendarAndReminderLists()
                 await self?.updateEvents()

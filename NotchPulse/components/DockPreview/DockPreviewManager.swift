@@ -270,6 +270,12 @@ final class DockPreviewManager: ObservableObject {
 
     private func handleGlobalMouseMove() {
         guard Defaults[.enableDockPreview] else { return }
+        if NotchPulseLockMonitor.isScreenActuallyLocked() {
+            if isPanelVisible {
+                dismissImmediately()
+            }
+            return
+        }
 
         let mouseLoc = NSEvent.mouseLocation
 
@@ -721,12 +727,17 @@ final class DockPreviewManager: ObservableObject {
             }
         }
 
+        // Use native macOS Accessibility subrole so only real application items are previewed
+        // (automatically skips Trash, Separators, Folder Stacks, Minimized Windows, and Web URLs across ALL system languages).
+        var subroleRef: AnyObject?
+        AXUIElementCopyAttributeValue(targetElement, kAXSubroleAttribute as CFString, &subroleRef)
+        if let subrole = subroleRef as? String, !subrole.isEmpty, subrole != "AXApplicationDockItem" {
+            return nil
+        }
+
         var titleRef: AnyObject?
         AXUIElementCopyAttributeValue(targetElement, kAXTitleAttribute as CFString, &titleRef)
         guard let title = titleRef as? String, !title.isEmpty else { return nil }
-
-        // Ignore trash and separator items
-        if title == "Trash" || title == "Thùng rác" || title == "Bin" { return nil }
 
         var posRef: AnyObject?
         var sizeRef: AnyObject?

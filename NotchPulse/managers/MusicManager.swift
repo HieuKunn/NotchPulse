@@ -669,11 +669,6 @@ class MusicManager: ObservableObject {
         }
     }
 
-    /// Placeholder dislike function
-    func dislikeCurrentTrack() {
-        setFavorite(false)
-    }
-
     // MARK: - Lyrics
     func ensureLyricsLoaded() {
         guard !songTitle.isEmpty else { return }
@@ -1425,10 +1420,16 @@ class MusicManager: ObservableObject {
         }
     }
     func openMusicApp() {
-        guard let bundleID = bundleIdentifier else {
+        guard let resolvedBundleID = DynamicBrowserDiscovery.resolveHostApplicationBundleID(
+            processIdentifier: nil,
+            parentBundle: nil,
+            rawBundle: bundleIdentifier,
+            previousBundle: nil
+        ), !resolvedBundleID.isEmpty else {
             print("Error: appBundleIdentifier is nil")
             return
         }
+        let bundleID = resolvedBundleID
 
         let workspace = NSWorkspace.shared
         if let appURL = workspace.urlForApplication(withBundleIdentifier: bundleID) {
@@ -1453,51 +1454,6 @@ class MusicManager: ObservableObject {
                     await youtubeController.pollPlaybackState()
                 } else {
                     await self?.activeController?.updatePlaybackInfo()
-                }
-            }
-        }
-    }
-    
-    
-    func syncVolumeFromActiveApp() async {
-        // Check if bundle identifier is valid and if the app is actually running
-        guard let bundleID = bundleIdentifier, !bundleID.isEmpty,
-              NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == bundleID }) else { return }
-        
-        var script: String?
-        if bundleID == "com.apple.Music" {
-            script = """
-            tell application "Music"
-                if it is running then
-                    get sound volume
-                else
-                    return 50
-                end if
-            end tell
-            """
-        } else if bundleID == "com.spotify.client" {
-            script = """
-            tell application "Spotify"
-                if it is running then
-                    get sound volume
-                else
-                    return 50
-                end if
-            end tell
-            """
-        } else {
-            // For unsupported apps, don't sync volume
-            return
-        }
-        
-        if let volumeScript = script,
-           let result = try? await AppleScriptHelper.execute(volumeScript) {
-            let volumeValue = result.int32Value
-            let currentVolume = Double(volumeValue) / 100.0
-            
-            await MainActor.run {
-                if abs(currentVolume - self.volume) > 0.01 {
-                    self.volume = currentVolume
                 }
             }
         }
@@ -1658,19 +1614,13 @@ public final class UniversalArtworkResolver {
             return
         }
 
-        let lowerBundle = (bundleIdentifier ?? "").lowercased()
-        let isBrowserSource = lowerBundle.contains("browser") || lowerBundle.contains("chrome")
-            || lowerBundle.contains("safari") || lowerBundle.contains("arc") || lowerBundle.contains("edge")
-            || lowerBundle.contains("brave") || lowerBundle.contains("opera") || lowerBundle.contains("vivaldi")
-            || lowerBundle.contains("chromium") || lowerBundle.contains("zen") || lowerBundle.contains("firefox")
-            || lowerBundle.contains("orion")
+        let isBrowserSource = DynamicBrowserDiscovery.isWebBrowser(bundleIdentifier)
 
         let task = Task<Data?, Never> { [weak self] () -> Data? in
             guard let self = self else { return nil }
 
             if isBrowserSource {
                 // 1. If artist is clearly specified and not a generic video host, prefer official album art
-                // This covers Spotify Web, Apple Music Web, Soundcloud, Deezer Web, Tidal Web.
                 let isGenericHost = cleanArtist.isEmpty || cleanArtist.lowercased() == "youtube"
                 if !isGenericHost {
                     if let itunesData = await self.fetchFromiTunes(title: cleanTitle, artist: cleanArtist) {
@@ -1683,20 +1633,13 @@ public final class UniversalArtworkResolver {
                     }
                 }
 
-                // 2. Direct browser extraction from active media tab (100% exact thumbnail for YouTube/video)
-                if let bundle = bundleIdentifier,
-                   let directThumb = await self.fetchDirectBrowserYouTubeThumbnail(bundleIdentifier: bundle, targetTitle: cleanTitle) {
-                    self.cacheArtworkData(directThumb, title: title, artist: artist)
-                    return directThumb
-                }
-
-                // 3. High-precision YouTube search by video title
+                // 2. High-precision YouTube thumbnail lookup by title/artist (works automatically for any browser with zero AppleScript or hardcoded browser lists)
                 if let ytData = await self.fetchFromYouTube(title: title, artist: artist) {
                     self.cacheArtworkData(ytData, title: title, artist: artist)
                     return ytData
                 }
 
-                // 4. Final fallback to iTunes Store if artist was generic
+                // 3. Final fallback to iTunes Store if artist was generic
                 if isGenericHost, let itunesData = await self.fetchFromiTunes(title: cleanTitle, artist: cleanArtist) {
                     self.cacheArtworkData(itunesData, title: title, artist: artist)
                     return itunesData
@@ -1728,10 +1671,14 @@ public final class UniversalArtworkResolver {
 
         Task {
             let result = await task.value
-            self.lock.lock()
-            self.inFlightTasks.removeValue(forKey: key)
-            self.lock.unlock()
+            self.removeInFlightTask(forKey: key)
             completion(result)
+        }
+    }
+
+    private func removeInFlightTask(forKey key: String) {
+        lock.withLock {
+            _ = inFlightTasks.removeValue(forKey: key)
         }
     }
 
@@ -1749,191 +1696,6 @@ public final class UniversalArtworkResolver {
         memoryCache.removeAllObjects()
         lock.unlock()
     }
-
-    // MARK: - Direct Browser Integration
-
-    /// Queries the browser window via AppleScript to extract the active YouTube watch URL and its thumbnail
-    private func fetchDirectBrowserYouTubeThumbnail(bundleIdentifier: String, targetTitle: String) async -> Data? {
-        // Browser scripting may be unavailable on the lock screen, but do not
-        // block this path here: cached artwork or the resolver's iTunes/Deezer/
-        // YouTube fallbacks can still provide the correct thumbnail.
-        guard !NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).isEmpty else {
-            return nil
-        }
-
-        let cleanTarget = targetTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanTarget.isEmpty else { return nil }
-
-        let escapedTarget = cleanTarget
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-
-        let lower = bundleIdentifier.lowercased()
-        let isSafari = lower.contains("safari")
-        let appName: String
-        if isSafari {
-            appName = "Safari"
-        } else if lower.contains("chrome") {
-            appName = "Google Chrome"
-        } else if lower.contains("brave") {
-            appName = "Brave Browser"
-        } else if lower.contains("edge") {
-            appName = "Microsoft Edge"
-        } else if lower.contains("arc") || lower.contains("thebrowser") {
-            appName = "Arc"
-        } else {
-            return nil
-        }
-
-        let isArc = (appName == "Arc")
-        let script: String
-        if isArc {
-            script = """
-            with timeout of 2 seconds
-                tell application "Arc"
-                    -- 1. Fast path: active tab of front window
-                    try
-                        if (count of windows) > 0 then
-                            tell front window to tell active tab
-                                set u to (get URL)
-                                if u contains "youtube.com/watch" or u contains "music.youtube.com" or u contains "youtu.be/" or u contains "youtube.com/shorts/" then
-                                    return u
-                                end if
-                            end tell
-                        end if
-                    end try
-                    -- 2. Search windows and tabs by title without executing javascript
-                    try
-                        repeat with winIdx from 1 to (count of windows)
-                            repeat with tabIdx from 1 to (count of tabs of window winIdx)
-                                tell tab tabIdx of window winIdx
-                                    set u to (get URL)
-                                    if u contains "youtube.com/watch" or u contains "music.youtube.com" or u contains "youtu.be/" or u contains "youtube.com/shorts/" then
-                                        set docTitle to (get title)
-                                        if docTitle contains "\(escapedTarget)" or "\(escapedTarget)" contains docTitle then
-                                            return u
-                                        end if
-                                    end if
-                                end tell
-                            end repeat
-                        end repeat
-                    end try
-                    return ""
-                end tell
-            end timeout
-            """
-        } else if isSafari {
-            script = """
-            with timeout of 2 seconds
-                tell application "\(appName)"
-                    -- 1. Fast path: current tab of front window
-                    try
-                        if (count of windows) > 0 then
-                            set curTab to current tab of front window
-                            set u to (URL of curTab as text)
-                            if u contains "youtube.com/watch" or u contains "music.youtube.com" or u contains "youtu.be/" or u contains "youtube.com/shorts/" then
-                                return u
-                            end if
-                        end if
-                    end try
-                    -- 2. Search all tabs
-                    try
-                        repeat with w in windows
-                            repeat with t in tabs of w
-                                set u to (URL of t as text)
-                                if u contains "youtube.com/watch" or u contains "music.youtube.com" or u contains "youtu.be/" or u contains "youtube.com/shorts/" then
-                                    set docTitle to (name of t as text)
-                                    if docTitle contains "\(escapedTarget)" or "\(escapedTarget)" contains docTitle then
-                                        return u
-                                    end if
-                                end if
-                            end repeat
-                        end repeat
-                    end try
-                    return ""
-                end tell
-            end timeout
-            """
-        } else {
-            script = """
-            with timeout of 2 seconds
-                tell application "\(appName)"
-                    -- 1. Fast path: active tab of front window
-                    try
-                        if (count of windows) > 0 then
-                            set curTab to active tab of front window
-                            set u to (URL of curTab as text)
-                            if u contains "youtube.com/watch" or u contains "music.youtube.com" or u contains "youtu.be/" or u contains "youtube.com/shorts/" then
-                                return u
-                            end if
-                        end if
-                    end try
-                    -- 2. Search all tabs by native property (title)
-                    try
-                        repeat with w in windows
-                            repeat with t in tabs of w
-                                set u to (URL of t as text)
-                                if u contains "youtube.com/watch" or u contains "music.youtube.com" or u contains "youtu.be/" or u contains "youtube.com/shorts/" then
-                                    set docTitle to (title of t as text)
-                                    if docTitle contains "\(escapedTarget)" or "\(escapedTarget)" contains docTitle then
-                                        return u
-                                    end if
-                                end if
-                            end repeat
-                        end repeat
-                    end try
-                    return ""
-                end tell
-            end timeout
-            """
-        }
-
-        do {
-            guard let res = try await AppleScriptHelper.execute(script),
-                  let urlStr = res.stringValue, !urlStr.isEmpty else {
-                return nil
-            }
-
-            var foundVideoID: String?
-            let ytPatterns = [
-                #"[?&]v=([a-zA-Z0-9_-]{11})"#,
-                #"youtu\.be\/([a-zA-Z0-9_-]{11})"#,
-                #"\/shorts\/([a-zA-Z0-9_-]{11})"#,
-                #"\/embed\/([a-zA-Z0-9_-]{11})"#
-            ]
-            for pat in ytPatterns {
-                if let regex = try? NSRegularExpression(pattern: pat, options: []),
-                   let match = regex.firstMatch(in: urlStr, options: [], range: NSRange(location: 0, length: (urlStr as NSString).length)),
-                   match.numberOfRanges >= 2 {
-                    foundVideoID = (urlStr as NSString).substring(with: match.range(at: 1))
-                    break
-                }
-            }
-
-            guard let vId = foundVideoID, vId.count == 11 else {
-                return nil
-            }
-
-            let candidateURLs = [
-                "https://i.ytimg.com/vi/\(vId)/maxresdefault.jpg",
-                "https://i.ytimg.com/vi/\(vId)/hq720.jpg",
-                "https://i.ytimg.com/vi/\(vId)/hqdefault.jpg",
-                "https://i.ytimg.com/vi/\(vId)/mqdefault.jpg"
-            ]
-
-            for thumbUrlStr in candidateURLs {
-                if let thumbURL = URL(string: thumbUrlStr),
-                   let imgData = await downloadImage(from: thumbURL) {
-                    return imgData
-                }
-            }
-        } catch {
-            return nil
-        }
-        return nil
-    }
-
-    // MARK: - Resolvers
 
     /// Queries Apple's public iTunes Search API for official high-resolution album cover art
     private func fetchFromiTunes(title: String, artist: String) async -> Data? {

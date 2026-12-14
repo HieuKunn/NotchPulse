@@ -28,13 +28,12 @@ final class NotchPulseFaceUnlockCoordinator {
     private var scanWindowDuration: TimeInterval {
         TimeInterval(NotchPulseFaceIDSettings.shared.faceDetectionSeconds)
     }
-    /// Requires sustained, clear below-threshold frames so lid opening or poor angles don't trigger premature failure.
-    private let wrongFaceStreakThreshold = 20
+    /// Requires several consecutive below-threshold frames so a single bad-angle read doesn't trigger premature failure (aligned with Glance).
+    private let wrongFaceStreakThreshold = 8
     /// Every scan cold-starts the camera; frames before auto-exposure settles are discarded so an underexposed warm-up (dim
-    /// room, e.g. opening the lid in the morning) can't burn the wrong-face streak in under a second. The floor covers the
-    /// first frames arriving before AE even reports adjusting; the ceiling keeps a never-settling AE from eating the window.
-    private let cameraWarmUpFloor: Duration = .milliseconds(250)
-    private let cameraWarmUpCeiling: Duration = .milliseconds(1500)
+    /// room, e.g. opening the lid in the morning) can't burn the wrong-face streak in under a second.
+    private let cameraWarmUpFloor: Duration = .milliseconds(200)
+    private let cameraWarmUpCeiling: Duration = .milliseconds(1200)
 
     private(set) var statusMessage = "Idle"
     private(set) var lastOutcome: String?
@@ -98,10 +97,13 @@ final class NotchPulseFaceUnlockCoordinator {
                 }
                 self.evaluateTask?.cancel()
                 self.evaluateTask = Task { @MainActor [weak self] in
-                    // Glance baseline: 300ms settle delay allows WindowServer and CGSession to stabilize
-                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    guard let self else { return }
+                    // Fast-path: if CGSession already confirms screen lock, arm immediately without artificial 300ms lag.
+                    if !NotchPulseLockMonitor.isScreenActuallyLocked(bypassCache: true) {
+                        try? await Task.sleep(nanoseconds: 180_000_000)
+                    }
                     guard !Task.isCancelled else { return }
-                    await self?.evaluateTrigger()
+                    await self.evaluateTrigger()
                 }
             }
         }
@@ -158,10 +160,9 @@ final class NotchPulseFaceUnlockCoordinator {
             return
         }
 
-        // Only auto-scan on wake if 'On wake' is selected in Settings.
-        // On lock: NEVER auto-scan immediately (avoids unlocking right after locking the Mac);
-        //          always arms in closed silhouette mode and waits for hover.
-        let shouldAutoScan = (signal == .onWake) && NotchPulseFaceIDSettings.shared.unlockTriggers.contains(.onWake)
+        // Match Glance: a deselected trigger skips auto-scan while still arming hover-to-start,
+        // and any selected trigger (.onWake, .onLock) auto-scans immediately.
+        let shouldAutoScan = NotchPulseFaceIDSettings.shared.unlockTriggers.contains(signal)
 
         // Headless has nothing to arm/hover, so if this signal isn't selected there's nothing to do — and hasArmedForCurrentLock
         // must stay false, or a later selected signal could never fire (nothing else calls arm() to reset it).
@@ -281,7 +282,7 @@ final class NotchPulseFaceUnlockCoordinator {
     }
 
     private func startScanCycle() {
-        guard scanTask == nil else { return }
+        scanTask?.cancel()
         autoRetryTask?.cancel()
         autoRetryTask = nil
         scanGeneration &+= 1
@@ -298,6 +299,15 @@ final class NotchPulseFaceUnlockCoordinator {
             }
         }
         guard NotchPulseLockMonitor.isScreenActuallyLocked() else { return }
+
+        let showsUI = self.showsUI
+        if showsUI {
+            // Expand into Face ID scanning UI immediately on frame 0 instead of sitting as a
+            // black closed block for 1-2.5s while AVCaptureSession hardware cold-starts.
+            // observeScanWindow() resets the timeout once the first real camera frame arrives.
+            FaceIDOverlayController.shared.beginScanning()
+        }
+        statusMessage = "Looking for your face…"
 
         await camera.start(processingFrames: true, allowAccessPrompt: false)
         guard generation == scanGeneration else {
@@ -317,12 +327,6 @@ final class NotchPulseFaceUnlockCoordinator {
             }
             return
         }
-
-        let showsUI = self.showsUI
-        if showsUI {
-            FaceIDOverlayController.shared.beginScanning()
-        }
-        statusMessage = "Looking for your face…"
 
         let outcome = await observeScanWindow(
             scanWindowSeconds: scanWindowDuration,
@@ -421,7 +425,7 @@ final class NotchPulseFaceUnlockCoordinator {
         
         var firstValidFrameAt: ContinuousClock.Instant?
         var scanDeadline: ContinuousClock.Instant = loopStartedAt + .seconds(scanWindowSeconds + 2.0)
-        let lidGracePeriod: Duration = .milliseconds(1300)
+        let lidGracePeriod: Duration = .milliseconds(500)
 
         while ContinuousClock.now < scanDeadline, !Task.isCancelled,
               !requireOverlayScanning || FaceIDOverlayController.shared.phase == .scanning {

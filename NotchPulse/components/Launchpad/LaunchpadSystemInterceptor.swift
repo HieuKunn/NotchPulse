@@ -782,7 +782,7 @@ final class LaunchpadSystemInterceptor {
     }
 
     private func handleMultitouchPinchIn() {
-        guard Defaults[.enableLaunchpad] else { return }
+        guard Defaults[.enableLaunchpad], !NotchPulseLockMonitor.isScreenActuallyLocked() else { return }
         let controller = LaunchpadWindowController.shared
         guard !controller.isPresented else { return }
         let now = Date()
@@ -868,7 +868,7 @@ final class LaunchpadSystemInterceptor {
     }
 
     private func handleExternalLaunchpadHIDKey() {
-        guard Defaults[.enableLaunchpad] else { return }
+        guard Defaults[.enableLaunchpad], !NotchPulseLockMonitor.isScreenActuallyLocked() else { return }
         let now = Date()
         guard now.timeIntervalSince(lastTriggerAt) >= 0.45 else { return }
         lastTriggerAt = now
@@ -1068,7 +1068,7 @@ final class LaunchpadSystemInterceptor {
     }
 
     private func triggerLaunchpadFromTap(dismissWindowSeconds: TimeInterval) {
-        guard Defaults[.enableLaunchpad] else { return }
+        guard Defaults[.enableLaunchpad], !NotchPulseLockMonitor.isScreenActuallyLocked() else { return }
         let now = Date()
         lastTriggerAt = now
         suppressNativeDismissUntil = now.addingTimeInterval(dismissWindowSeconds)
@@ -1492,7 +1492,7 @@ final class LaunchpadSystemInterceptor {
     }
 
     private func handleSystemAppsPopupDetected(fromNativeTrigger: Bool) {
-        guard Defaults[.enableLaunchpad] else { return }
+        guard Defaults[.enableLaunchpad], !NotchPulseLockMonitor.isScreenActuallyLocked() else { return }
 
         for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.apps.launcher") {
             app.hide()

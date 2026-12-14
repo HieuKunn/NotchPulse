@@ -529,6 +529,7 @@ final class MediaKeyInterceptor {
     }
     
     private func openSystemSettings(for keyType: NXKeyType, command: Bool) {
+        guard !NotchPulseLockMonitor.isScreenActuallyLocked() else { return }
         let urlString: String
         
         switch keyType {

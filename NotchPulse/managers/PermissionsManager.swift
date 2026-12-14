@@ -236,11 +236,11 @@ public final class PermissionsManager: ObservableObject {
     }
 
     public func refreshMusicAutomation() {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let status = MediaAutomationPermissionHelper.overallMusicAutomationStatus()
-            DispatchQueue.main.async {
-                self?.musicAutomationStatus = status
-            }
+        Task { [weak self] in
+            let status = await Task.detached(priority: .userInitiated) {
+                MediaAutomationPermissionHelper.overallMusicAutomationStatus()
+            }.value
+            self?.musicAutomationStatus = status
         }
     }
 

@@ -6,8 +6,6 @@ struct AudioHubNotchView: View {
     @ObservedObject var audioManager = AudioDeviceManager.shared
     @EnvironmentObject var vm: NotchPulseViewModel
 
-    @AppStorage("NotchPulse_AudioHubAppsExpanded") private var isAppsExpanded: Bool = true
-
     private var activeOutputName: String {
         audioManager.defaultOutputDevice?.name ?? loc("Speakers")
     }

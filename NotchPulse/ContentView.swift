@@ -43,16 +43,6 @@ struct ContentView: View {
     @Default(.hoverAreaPadding) var hoverAreaPadding: Double
 
     private let animationSpring = Animation.interactiveSpring(response: 0.38, dampingFraction: 0.8, blendDuration: 0)
-    private let openAnimation = Animation.spring(response: 0.38, dampingFraction: 0.8, blendDuration: 0)
-    private let closeAnimation = Animation.spring(response: 0.38, dampingFraction: 0.84, blendDuration: 0)
-    private var faceIDAnimation: Animation {
-        let isFaceIDOpening = isFaceIDActive && faceIDOverlay.phase != .collapsing && faceIDOverlay.phase != .closed
-        return isFaceIDOpening ? openAnimation : closeAnimation
-    }
-
-    @State private var isScanPulseDimmed = false
-    @State private var scanPulseTask: Task<Void, Never>?
-    @State private var visualIsFaceIDExpanded: Bool = false
 
     // CRITICAL ARCHITECTURAL NOTE: DO NOT DELETE OR WRAP WITH @ObservedObject!
     // FaceIDOverlayController is annotated with @Observable (Swift Observation framework),
@@ -69,46 +59,6 @@ struct ContentView: View {
             || NotchPulseLockMonitor.isScreenActuallyLocked()
             || faceIDOverlay.isSessionActive
             || faceIDOverlay.phase == .scanning
-    }
-
-    private var isEffectivelyLockedWithFaceID: Bool {
-        isFaceIDActive || faceIDOverlay.isArmed || faceIDOverlay.phase != .closed || NotchPulseFaceIDSettings.shared.isFaceUnlockEnabled
-    }
-
-    private var isFaceIDActive: Bool {
-        false
-    }
-
-    private var isFaceIDContentActive: Bool {
-        false
-    }
-
-    private var isFaceIDContentVisible: Bool {
-        false
-    }
-
-    private var targetIsFaceIDExpanded: Bool {
-        guard isFaceIDActive else { return false }
-        switch faceIDOverlay.phase {
-        case .scanning, .success, .failure, .onboarding:
-            return true
-        case .closed, .collapsing:
-            return false
-        }
-    }
-
-    private func updateFaceIDExpansion() {
-        let wantExpanded = targetIsFaceIDExpanded
-        guard wantExpanded != visualIsFaceIDExpanded else { return }
-        let anim = wantExpanded ? openAnimation : closeAnimation
-        withAnimation(anim) {
-            visualIsFaceIDExpanded = wantExpanded
-        }
-    }
-
-    private var isMinimalScan: Bool {
-        if case .onboarding = faceIDOverlay.content { return false }
-        return faceIDOverlay.activeUnlockStyle == .minimal
     }
 
     private var currentScreen: NSScreen? {
@@ -129,85 +79,14 @@ struct ContentView: View {
         return effectiveDynamicIslandTopOffset(for: currentScreen, userOffset: dynamicIslandTopOffset)
     }
 
-    private var faceIDOpenSize: CGSize {
-        let isDynamicIsland = notchStyle == .dynamicIsland
-        let controller = faceIDOverlay
-
-        if case .onboarding(let enrollmentController) = controller.content {
-            return enrollmentController.panelSize
-        }
-
-        if isMinimalScan {
-            if isDynamicIsland {
-                return CGSize(
-                    width: max(FaceIDOverlayGeometry.minimalPillOpenWidth, vm.closedNotchSize.width + 60),
-                    height: baseClosedHeight
-                )
-            } else {
-                let topR = FaceIDOverlayGeometry.minimalNotchTopRadius
-                let flank = FaceIDOverlayGeometry.minimalNotchFlankWidth
-                return CGSize(
-                    width: vm.closedNotchSize.width + (topR * 2) + (flank * 2),
-                    height: max(vm.effectiveClosedNotchHeight, FaceIDOverlayGeometry.minimalPillOpenHeight)
-                )
-            }
-        }
-
-        if isDynamicIsland {
-            return FaceIDOverlayGeometry.pillOpenSize
-        } else {
-            let baseWidth = max(FaceIDOverlayGeometry.notchOpenSize.width, vm.closedNotchSize.width)
-            let topR = FaceIDOverlayGeometry.openTopRadius
-            return CGSize(
-                width: baseWidth + (topR * 2),
-                height: FaceIDOverlayGeometry.notchOpenSize.height
-            )
-        }
-    }
-
-    private var targetFaceIDSize: CGSize {
-        if !visualIsFaceIDExpanded {
-            return CGSize(
-                width: isDynamicIsland ? compactDynamicIslandWidth : vm.closedNotchSize.width,
-                height: baseClosedHeight
-            )
-        }
-        return faceIDOpenSize
-    }
-
     private var topCornerRadius: CGFloat {
-        if isFaceIDActive {
-            if !visualIsFaceIDExpanded {
-                return ((vm.notchState == .open) && Defaults[.cornerRadiusScaling])
-                         ? cornerRadiusInsets.opened.top
-                         : cornerRadiusInsets.closed.top
-            }
-            if isMinimalScan {
-                return FaceIDOverlayGeometry.minimalNotchTopRadius
-            }
-            return FaceIDOverlayGeometry.openTopRadius
-        }
-        return ((vm.notchState == .open) && Defaults[.cornerRadiusScaling])
-                 ? cornerRadiusInsets.opened.top
-                 : cornerRadiusInsets.closed.top
+        ((vm.notchState == .open) && Defaults[.cornerRadiusScaling])
+            ? cornerRadiusInsets.opened.top
+            : cornerRadiusInsets.closed.top
     }
 
     private var bottomCornerRadius: CGFloat {
-        if isFaceIDActive {
-            if !visualIsFaceIDExpanded {
-                return ((vm.notchState == .open) && Defaults[.cornerRadiusScaling])
-                    ? cornerRadiusInsets.opened.bottom
-                    : cornerRadiusInsets.closed.bottom
-            }
-            if isMinimalScan {
-                return FaceIDOverlayGeometry.minimalNotchBottomRadius
-            }
-            if case .onboarding(let controller) = faceIDOverlay.content {
-                return controller.panelBottomRadius
-            }
-            return isDynamicIsland ? FaceIDOverlayGeometry.pillOpenCornerRadius : FaceIDOverlayGeometry.openBottomRadius
-        }
-        return ((vm.notchState == .open) && Defaults[.cornerRadiusScaling])
+        ((vm.notchState == .open) && Defaults[.cornerRadiusScaling])
             ? cornerRadiusInsets.opened.bottom
             : cornerRadiusInsets.closed.bottom
     }
@@ -275,8 +154,8 @@ struct ContentView: View {
     }
 
     private var computedChinWidth: CGFloat {
-        if isFaceIDActive || isFaceIDSettlingAfterClose {
-            return targetFaceIDSize.width
+        if isFaceIDSettlingAfterClose {
+            return isDynamicIsland ? compactDynamicIslandWidth : vm.closedNotchSize.width
         }
         return baseChinWidth
     }
@@ -292,16 +171,7 @@ struct ContentView: View {
         return isDynamicIsland ? 32 : max(vm.closedNotchSize.height, 0)
     }
     private var islandRadius: CGFloat {
-        if isFaceIDActive {
-            if !visualIsFaceIDExpanded {
-                return isDynamicIsland ? (baseClosedHeight > 0 ? baseClosedHeight / 2 : 16) : max(14, vm.effectiveClosedNotchHeight / 2)
-            }
-            if isMinimalScan {
-                return FaceIDOverlayGeometry.minimalPillOpenHeight / 2
-            }
-            return FaceIDOverlayGeometry.pillOpenCornerRadius
-        }
-        return vm.notchState == .open ? 26 : (isDynamicIsland ? (baseClosedHeight > 0 ? baseClosedHeight / 2 : 16) : max(14, vm.effectiveClosedNotchHeight / 2))
+        vm.notchState == .open ? 26 : (isDynamicIsland ? (baseClosedHeight > 0 ? baseClosedHeight / 2 : 16) : max(14, vm.effectiveClosedNotchHeight / 2))
     }
     private var isDefaultHUDActive: Bool {
         guard coordinator.sneakPeek.show && vm.notchState == .closed else { return false }
@@ -312,18 +182,12 @@ struct ContentView: View {
         return !Defaults[.inlineHUD]
     }
     private var currentNotchWidth: CGFloat {
-        if isFaceIDActive {
-            return targetFaceIDSize.width
-        }
         if vm.notchState == .open {
             return isDynamicIsland ? notchOpenWidth : (notchOpenWidth + topCornerRadius * 2)
         }
         return computedChinWidth
     }
     private var currentNotchHeight: CGFloat {
-        if isFaceIDActive {
-            return targetFaceIDSize.height
-        }
         if vm.notchState == .open {
             return vm.effectiveOpenHeight
         }
@@ -398,48 +262,45 @@ struct ContentView: View {
             .opacity(isHiddenInFS ? 0 : 1)
     }
 
+    @ViewBuilder
+    private var interactiveNotchContainer: some View {
+        applyHitShape(
+            mainNotchContainer
+                .animation(animationSpring, value: vm.notchState)
+                .animation(animationSpring, value: currentNotchWidth)
+                .animation(animationSpring, value: currentNotchHeight)
+                .animation(animationSpring, value: vm.isHoverRevealed)
+                .animation(animationSpring, value: isEffectivelyHiddenInFullscreen)
+                .animation(.smooth, value: gestureProgress)
+                .onHover { hovering in
+                    if shouldHandleFaceIDHover(hovering: hovering) {
+                        FaceIDOverlayController.shared.setHovering(hovering)
+                        if hovering && faceIDOverlay.phase != .onboarding {
+                            FaceIDOverlayController.shared.activate()
+                        }
+                    }
+                }
+        )
+        .onTapGesture {
+            if shouldHandleFaceIDTap() {
+                FaceIDOverlayController.shared.activate()
+                return
+            }
+            if MissionControlObserver.shared.checkIsMissionControlActive() {
+                return
+            }
+            if vm.notchState == .closed {
+                doOpen()
+            }
+        }
+    }
+
     private var notchContent: some View {
         ZStack(alignment: .top) {
             topEdgeHoverSensor
             VStack(spacing: 0) {
-                mainNotchContainer
-                    .animation(animationSpring, value: vm.notchState)
-                    .animation(animationSpring, value: currentNotchWidth)
-                    .animation(animationSpring, value: currentNotchHeight)
-                    .animation(animationSpring, value: vm.isHoverRevealed)
-                    .animation(animationSpring, value: isEffectivelyHiddenInFullscreen)
-                    .animation(faceIDAnimation, value: isFaceIDActive)
-                    .animation(faceIDAnimation, value: targetFaceIDSize)
-                    .animation(.smooth, value: gestureProgress)
-                    .onHover { hovering in
-                        if shouldHandleFaceIDHover(hovering: hovering) {
-                            FaceIDOverlayController.shared.setHovering(hovering)
-                            if hovering && faceIDOverlay.phase != .onboarding {
-                                FaceIDOverlayController.shared.activate()
-                            }
-                        }
-                    }
-                    .conditionalModifier(!isFaceIDContentActive) { view in
-                        applyHitShape(view)
-                            .onTapGesture {
-                                if shouldHandleFaceIDTap() {
-                                    FaceIDOverlayController.shared.activate()
-                                    return
-                                }
-                                if MissionControlObserver.shared.checkIsMissionControlActive() {
-                                    return
-                                }
-                                if vm.notchState == .closed {
-                                    doOpen()
-                                }
-                            }
-                    }
-                    .onAppear {
-                        visualIsFaceIDExpanded = targetIsFaceIDExpanded
-                    }
+                interactiveNotchContainer
                     .onChange(of: faceIDOverlay.phase) { oldPhase, newPhase in
-                        updateFaceIDExpansion()
-                        updateScanPulse()
                         if newPhase == .collapsing {
                             isFaceIDSettlingAfterClose = true
                         } else if newPhase == .closed && (oldPhase == .collapsing || oldPhase == .success || oldPhase == .failure) {
@@ -458,9 +319,6 @@ struct ContentView: View {
                                 (AppDelegate.shared?.window as? NotchPulseSkyLightWindow)?.makeKeyAndOrderFront(nil)
                             }
                         }
-                    }
-                    .onChange(of: isFaceIDActive) { _, _ in
-                        updateFaceIDExpansion()
                     }
                     .onReceive(NotificationCenter.default.publisher(for: .sharingDidFinish)) { _ in
                         if vm.notchState == .open && !isHovering && canCloseOnHoverExit {
@@ -648,9 +506,6 @@ struct ContentView: View {
                 }
             }
         }
-        .onAppear {
-            updateScanPulse()
-        }
         .onReceive(NotificationCenter.default.publisher(for: .closeNotchPreview)) { _ in
             // Settings and other preview callers force the notch closed. Any
             // hover task created before that transition must be cancelled, or
@@ -677,47 +532,11 @@ struct ContentView: View {
             contentDropResetTask = nil
             anyDropDebounceTask?.cancel()
             anyDropDebounceTask = nil
-            stopScanPulse()
         }
     }
 
     var body: some View {
         notchContent
-    }
-
-    private func updateScanPulse() {
-        if faceIDOverlay.phase == .scanning {
-            startScanPulse()
-        } else {
-            stopScanPulse()
-        }
-    }
-
-    private func startScanPulse() {
-        guard scanPulseTask == nil else { return }
-        let entryDelay = (isDynamicIsland ? FaceIDOverlayGeometry.pillEnterExpansionDelay : 0) + FaceIDOverlayGeometry.scanPulseStartDelay
-        let half = FaceIDOverlayGeometry.scanPulseHalfCycleDuration
-        let hold = FaceIDOverlayGeometry.scanPulseHoldDuration
-        scanPulseTask = Task {
-            try? await Task.sleep(for: .seconds(entryDelay))
-            while !Task.isCancelled {
-                withAnimation(.easeInOut(duration: half)) { self.isScanPulseDimmed = true }
-                try? await Task.sleep(for: .seconds(half + hold))
-                guard !Task.isCancelled else { break }
-
-                withAnimation(.easeInOut(duration: half)) { self.isScanPulseDimmed = false }
-                try? await Task.sleep(for: .seconds(half + hold))
-            }
-        }
-    }
-
-    private func stopScanPulse() {
-        scanPulseTask?.cancel()
-        scanPulseTask = nil
-        guard isScanPulseDimmed else { return }
-        withAnimation(.easeOut(duration: FaceIDOverlayGeometry.scanPulseSettleDuration)) {
-            isScanPulseDimmed = false
-        }
     }
 
     @ViewBuilder
@@ -734,7 +553,7 @@ struct ContentView: View {
                     )
                     .padding(.top, 40)
                     Spacer()
-                } else if isEffectivelyLocked && !isFaceIDContentActive {
+                } else if isEffectivelyLocked {
                     Rectangle().fill(.clear).frame(
                         width: (notchStyle == .dynamicIsland) ? compactDynamicIslandWidth : vm.closedNotchSize.width,
                         height: (notchStyle == .dynamicIsland) ? 32 : vm.effectiveClosedNotchHeight
@@ -763,22 +582,11 @@ struct ContentView: View {
                                 .transition(.opacity)
                             }
                         }
-                        .opacity((isFaceIDActive || isFaceIDSettlingAfterClose) ? 0 : 1)
-                        .animation(.easeInOut(duration: 0.35), value: (isFaceIDActive || isFaceIDSettlingAfterClose))
-
-                        // ARCHITECTURAL RULE: FaceIDContentView must ALWAYS remain on the top-most layer
-                        // with zIndex(999) inside NotchLayout ZStack so HUDs and header elements do not draw over it.
-                        if isFaceIDContentActive {
-                            FaceIDContentView()
-                                .zIndex(999)
-                                .opacity(isFaceIDContentVisible ? 1 : 0)
-                                .scaleEffect(isFaceIDContentVisible ? 1.0 : 0.8, anchor: .top)
-                                .animation(.easeInOut(duration: 0.24), value: isFaceIDContentVisible)
-                                .transition(.opacity)
-                        }
+                        .opacity(isFaceIDSettlingAfterClose ? 0 : 1)
+                        .animation(.easeInOut(duration: 0.35), value: isFaceIDSettlingAfterClose)
                     }
 
-                    if !isEffectivelyLocked && coordinator.sneakPeek.show && !isFaceIDActive && !isFaceIDSettlingAfterClose {
+                    if !isEffectivelyLocked && coordinator.sneakPeek.show && !isFaceIDSettlingAfterClose {
                         if (coordinator.sneakPeek.type != .music) && (coordinator.sneakPeek.type != .battery) && !Defaults[.inlineHUD] && vm.notchState == .closed {
                             SystemEventIndicatorModifier(
                                 eventType: $coordinator.sneakPeek.type,
@@ -822,7 +630,7 @@ struct ContentView: View {
                 }
             }
             .zIndex(2)
-            if !isEffectivelyLocked && vm.notchState == .open && !isFaceIDActive {
+            if !isEffectivelyLocked && vm.notchState == .open {
                 VStack {
                     switch vm.currentView {
                     case .home:
@@ -860,45 +668,6 @@ struct ContentView: View {
                 .allowsHitTesting(vm.notchState == .open)
                 .opacity(gestureProgress != 0 ? 1.0 - min(abs(gestureProgress) * 0.1, 0.3) : 1.0)
             }
-        }
-    }
-
-    @ViewBuilder
-    private func FaceIDContentView() -> some View {
-        let controller = faceIDOverlay
-        Group {
-            if case .onboarding(let enrollmentController) = controller.content {
-                FaceIDOnboardingNotchView(controller: enrollmentController)
-            } else if isMinimalScan {
-                FaceIDMinimalUnlockView(
-                    media: controller.media,
-                    isUnlocked: controller.phase == .success,
-                    edgeInset: isDynamicIsland ? 14 : (FaceIDOverlayGeometry.minimalContentEdgeInset + topCornerRadius),
-                    lockIconSize: isDynamicIsland ? FaceIDOverlayGeometry.minimalLockIconSize : FaceIDOverlayGeometry.minimalNotchLockIconSize,
-                    mediaWidth: isDynamicIsland ? FaceIDOverlayGeometry.minimalMediaWidth : FaceIDOverlayGeometry.minimalNotchMediaWidth,
-                    mediaVerticalInset: isDynamicIsland ? FaceIDOverlayGeometry.minimalMediaVerticalInset : FaceIDOverlayGeometry.minimalNotchMediaVerticalInset,
-                    pulseScale: isScanPulseDimmed ? FaceIDOverlayGeometry.scanPulseScale : 1.0,
-                    pulseOpacity: isScanPulseDimmed ? FaceIDOverlayGeometry.scanPulseOpacity : 1.0
-                )
-            } else {
-                let topPadding: CGFloat = (hasPhysicalNotch && !isDynamicIsland)
-                    ? vm.effectiveClosedNotchHeight + 6
-                    : (isDynamicIsland ? FaceIDOverlayGeometry.pillContentPaddingTop : FaceIDOverlayGeometry.notchContentPaddingTop)
-                FaceIDScanAnimationView(media: controller.media)
-                    .padding(.leading, isDynamicIsland ? FaceIDOverlayGeometry.pillContentPaddingLeading : FaceIDOverlayGeometry.notchContentPaddingLeading)
-                    .padding(.trailing, isDynamicIsland ? FaceIDOverlayGeometry.pillContentPaddingTrailing : FaceIDOverlayGeometry.notchContentPaddingTrailing)
-                    .padding(.top, topPadding)
-                    .padding(.bottom, isDynamicIsland ? FaceIDOverlayGeometry.pillContentPaddingBottom : FaceIDOverlayGeometry.notchContentPaddingBottom)
-                    .scaleEffect(0.92)
-                    .scaleEffect(isScanPulseDimmed ? FaceIDOverlayGeometry.scanPulseScale : 1.0)
-                    .opacity(isScanPulseDimmed ? FaceIDOverlayGeometry.scanPulseOpacity : 1.0)
-            }
-        }
-        .frame(width: targetFaceIDSize.width, height: targetFaceIDSize.height, alignment: isMinimalScan ? .center : .top)
-        .clipped()
-        .contentShape(Rectangle())
-        .onTapGesture {
-            FaceIDOverlayController.shared.activate()
         }
     }
 
@@ -1194,15 +963,11 @@ struct ContentView: View {
     }
 
     private func shouldHandleFaceIDHover(hovering: Bool) -> Bool {
-        if isEffectivelyLocked { return true }
-        if isFaceIDActive && (faceIDOverlay.phase == .scanning || faceIDOverlay.phase == .failure) { return true }
-        return false
+        isEffectivelyLocked
     }
 
     private func shouldHandleFaceIDTap() -> Bool {
-        if isEffectivelyLocked { return true }
-        if isFaceIDActive && (faceIDOverlay.phase == .failure || faceIDOverlay.phase == .scanning) { return true }
-        return false
+        isEffectivelyLocked
     }
 
     private func handleHover(_ hovering: Bool) {

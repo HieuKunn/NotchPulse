@@ -1,6 +1,7 @@
 import Cocoa
 import Combine
 import Defaults
+import IOKit.pwr_mgt
 import SwiftUI
 
 @MainActor
@@ -18,6 +19,32 @@ final class LockScreenMediaWindow: NSPanel, ObservableObject {
     private var lockReassertionTask: Task<Void, Never>?
     private var hasInstalledPlayerView = false
     private var backdropWindows: [String: NSWindow] = [:]
+    private var displaySleepAssertionID: IOPMAssertionID = 0
+    private var hasDisplaySleepAssertion: Bool = false
+
+    /// Keeps the display awake (preventing lock-screen auto-sleep) while expanded fullscreen media
+    /// is visible on the Lock Screen, and releases the power assertion immediately on collapse/hide/unlock.
+    private func updateDisplaySleepAssertion() {
+        let shouldPreventSleep = isWindowVisible && isFullScreen
+        if shouldPreventSleep && !hasDisplaySleepAssertion {
+            var assertionID: IOPMAssertionID = 0
+            let reason = "NotchPulse Expanded Lock Screen Media" as CFString
+            let status = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                reason,
+                &assertionID
+            )
+            if status == kIOReturnSuccess {
+                displaySleepAssertionID = assertionID
+                hasDisplaySleepAssertion = true
+            }
+        } else if !shouldPreventSleep && hasDisplaySleepAssertion {
+            IOPMAssertionRelease(displaySleepAssertionID)
+            displaySleepAssertionID = 0
+            hasDisplaySleepAssertion = false
+        }
+    }
     
     static func detectIsDark() -> Bool {
         if let style = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") {
@@ -328,6 +355,7 @@ final class LockScreenMediaWindow: NSPanel, ObservableObject {
     func setFullScreen(_ fullScreen: Bool) {
         guard let screen = getTargetScreen() else { return }
         self.isFullScreen = fullScreen
+        updateDisplaySleepAssertion()
         if fullScreen {
             MusicManager.shared.ensureArtworkLoaded()
             showBackdrops(targetScreen: screen)
@@ -372,6 +400,7 @@ final class LockScreenMediaWindow: NSPanel, ObservableObject {
         self.alphaValue = 1.0
         orderFrontRegardless()
         isWindowVisible = true
+        updateDisplaySleepAssertion()
         
         MusicManager.shared.isUIActive = true
         MusicManager.shared.ensureLyricsLoaded()
@@ -409,6 +438,7 @@ final class LockScreenMediaWindow: NSPanel, ObservableObject {
         self.orderOut(nil)
         self.isFullScreen = false
         self.isWindowVisible = false
+        updateDisplaySleepAssertion()
         MusicManager.shared.isUIActive = false
         if let screen = NSScreen.main {
             self.setFrame(self.targetCompactFrame(for: screen), display: false)
@@ -433,6 +463,7 @@ final class LockScreenMediaWindow: NSPanel, ObservableObject {
         }
         
         self.isWindowVisible = false
+        updateDisplaySleepAssertion()
         MusicManager.shared.isUIActive = false
         hideBackdrops(immediately: false)
         

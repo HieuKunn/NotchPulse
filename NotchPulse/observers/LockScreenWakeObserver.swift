@@ -124,26 +124,23 @@ final class LockScreenWakeObserver: ObservableObject {
         wakeTransitionTask?.cancel()
         wakeTransitionTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
-            // Brief settle delay: CGSession's reported state can lag the true state right after wake.
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled else { return }
-            
             NotchPulseLockMonitor.invalidateLockCache()
             NotchPulseVault.preflightKeychainAuthorization()
             if NotchPulseFaceEnrollmentStore.shared.activeIdentities.isEmpty {
                 NotchPulseFaceEnrollmentStore.shared.reloadIfUnlocked()
             }
             
-            // Progressive verification on wake: WindowServer can take 300-1200ms after overnight deep sleep
-            var isLocked = false
-            for delayMs in [0, 250, 450, 600] {
-                if delayMs > 0 {
+            // Check immediately on frame 0 first; only fall back to progressive settle delays
+            // if CGSession lags behind WindowServer after overnight deep sleep.
+            var isLocked = NotchPulseLockMonitor.isScreenActuallyLocked(bypassCache: true)
+            if !isLocked {
+                for delayMs in [150, 250, 450, 600] {
                     try? await Task.sleep(for: .milliseconds(delayMs))
-                }
-                guard !Task.isCancelled else { return }
-                if NotchPulseLockMonitor.isScreenActuallyLocked(bypassCache: true) {
-                    isLocked = true
-                    break
+                    guard !Task.isCancelled else { return }
+                    if NotchPulseLockMonitor.isScreenActuallyLocked(bypassCache: true) {
+                        isLocked = true
+                        break
+                    }
                 }
             }
             
