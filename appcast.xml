@@ -11,7 +11,7 @@
             <sparkle:version>516</sparkle:version>
             <sparkle:shortVersionString>5.7</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/HieuKunn/NotchPulse-Release-for-everyone/releases/download/v5.7/NotchPulse.app.zip" length="21363274" type="application/octet-stream" sparkle:edSignature="09PM6OSAwF1NOhE4V6+tYlpfvZzbq7yhFBSQ9Y9hPGHu5nWeYQEc0MsxVVtfVfGOgstfDx551gTVCGgTqiL+BA=="/>
+            <enclosure url="https://github.com/HieuKunn/NotchPulse-Release-for-everyone/releases/download/v5.7/NotchPulse.app.zip" length="21364633" type="application/octet-stream" sparkle:edSignature="y/8PiIREHnc43cw1qf7g6rXe6Ry24u61brQ5k/7/nS911uHVS41sxJJdbgoWGF/takYD6+uYBgT5vCEyoKhlDg=="/>
         </item>
         <item>
             <title>5.7</title>
