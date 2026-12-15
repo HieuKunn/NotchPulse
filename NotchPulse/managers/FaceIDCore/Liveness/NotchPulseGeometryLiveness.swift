@@ -9,10 +9,10 @@ struct GeometryTuning {
     /// `|mean residual| / mean(|residual|)` below this reads as landmark noise, not 3D parallax.
     var coherenceFloor: CGFloat = 0.35
     /// Minimum mean fit-set displacement (in interocular-distance units) before geometry votes at all.
-    var motionGate: CGFloat = 0.008
-    /// Minimum yaw range (degrees) before geometry votes — closes the "smooth phone wobble" case where
-    /// pure translation (no rotation) clears `motionGate` with zero real parallax.
-    var minYawRangeDegrees: CGFloat = 12
+    var motionGate: CGFloat = 0.006
+    /// Minimum yaw range (degrees) before geometry votes — closes the "smooth phone wobble" case while
+    /// allowing subtle natural frontal micro-turns instead of requiring a large head turn.
+    var minYawRangeDegrees: CGFloat = 7
 
     nonisolated static let `default` = GeometryTuning()
 }

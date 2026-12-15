@@ -222,6 +222,7 @@ class MusicManager: ObservableObject {
 
     // MARK: - Sleep & Wake Recovery
     private func handleSystemWake() {
+        guard Defaults[.enableMediaFeature] else { return }
         UniversalArtworkResolver.shared.clearInFlight()
 
         Task { @MainActor [weak self] in

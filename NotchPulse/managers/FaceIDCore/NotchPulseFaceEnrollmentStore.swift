@@ -102,6 +102,14 @@ struct FaceIdentity: Codable, Identifiable, Equatable, Sendable {
         isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
     }
 
+    /// Pure frontal template averaged exclusively from `.center` samples, free of
+    /// drift from the 16 angled enrollment poses.
+    nonisolated var frontalTemplate: [Float]? {
+        let centerSamples = samples.filter { $0.pose == "center" }
+        guard !centerSamples.isEmpty else { return nil }
+        return FaceEmbedding.average(centerSamples.map(\.embedding))
+    }
+
     /// The single vector actually compared against at recognition time.
     nonisolated var template: [Float]? {
         let centerSamples = samples.filter { $0.pose == "center" }

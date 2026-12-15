@@ -135,38 +135,50 @@ final class NotchPulseFaceRecognitionPipeline {
 
 struct ScoredIdentity {
     let identity: FaceIdentity
-    /// Similarity against the identity's averaged template.
+    /// Similarity against the identity's averaged multi-angle template.
     let centroidSimilarity: Float
+    /// Similarity against the identity's pure frontal (`.center`) sub-template, if enrolled.
+    let frontalSimilarity: Float?
     /// Similarity against the single closest individual sample — catches
     /// cases where averaging blurred together poses that shouldn't be
     /// blended.
     let maxSampleSimilarity: Float
+
+    /// Best template-level similarity (frontal or full centroid).
+    var bestTemplateSimilarity: Float {
+        max(centroidSimilarity, frontalSimilarity ?? centroidSimilarity)
+    }
 }
 
 extension NotchPulseFaceRecognitionPipeline {
-    /// Sorted by centroid similarity descending; includes stale identities (different embedder) since `bestMatch` is what excludes them from actually matching.
+    /// Sorted by best template similarity descending; includes stale identities (different embedder) since `bestMatch` is what excludes them from actually matching.
     nonisolated func score(_ embedding: [Float], against identities: [FaceIdentity]) -> [ScoredIdentity] {
         identities.compactMap { identity in
             guard let template = identity.template, !identity.samples.isEmpty else { return nil }
             let centroidSim = FaceEmbedding.cosineSimilarity(embedding, template)
+            let frontalSim = identity.frontalTemplate.map { FaceEmbedding.cosineSimilarity(embedding, $0) }
             let maxSim = identity.samples
                 .map { FaceEmbedding.cosineSimilarity(embedding, $0.embedding) }
                 .max() ?? centroidSim
-            return ScoredIdentity(identity: identity, centroidSimilarity: centroidSim, maxSampleSimilarity: maxSim)
-        }.sorted { $0.centroidSimilarity > $1.centroidSimilarity }
+            return ScoredIdentity(
+                identity: identity,
+                centroidSimilarity: centroidSim,
+                frontalSimilarity: frontalSim,
+                maxSampleSimilarity: maxSim
+            )
+        }.sorted { $0.bestTemplateSimilarity > $1.bestTemplateSimilarity }
     }
 
     /// Shared by Face Lab and NotchPulseFaceUnlockCoordinator so tuning stays consistent. No runner-up margin check: the same person can be enrolled multiple times under different appearances, so two of their own profiles legitimately score close together — a margin check can't tell that apart from two different people colliding.
     nonisolated func bestMatch(in scored: [ScoredIdentity], threshold: Float) -> ScoredIdentity? {
         guard let first = scored.first, !first.identity.isStale(comparedTo: embedder) else { return nil }
-        // When looking straight ahead, the live face strongly matches the frontal enrolled sample,
-        // but the full centroid might be pulled by multi-angle poses.
-        // We use an effective similarity that blends centroid and maximum sample match,
-        // while maintaining high accuracy and zero false positives.
-        let effectiveSim = max(first.centroidSimilarity, first.maxSampleSimilarity * 0.70 + first.centroidSimilarity * 0.30)
+        let baseSim = first.bestTemplateSimilarity
+        let effectiveSim = max(baseSim, first.maxSampleSimilarity * 0.75 + baseSim * 0.25)
         let sampleFloor = threshold - 0.04
-        guard (first.centroidSimilarity >= threshold && first.maxSampleSimilarity >= sampleFloor) ||
-              (first.maxSampleSimilarity >= threshold && effectiveSim >= threshold) else {
+        let frontalMatched = (first.frontalSimilarity ?? -1) >= threshold && first.maxSampleSimilarity >= (threshold - 0.03)
+        let centroidMatched = first.centroidSimilarity >= threshold && first.maxSampleSimilarity >= sampleFloor
+        let blendedMatched = first.maxSampleSimilarity >= (threshold + 0.01) && effectiveSim >= threshold
+        guard frontalMatched || centroidMatched || blendedMatched else {
             return nil
         }
         return first

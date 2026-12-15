@@ -321,7 +321,10 @@ final class NotchPulseFaceUnlockCoordinator {
             camera.stop()
             if showsUI {
                 FaceIDOverlayController.shared.finish(success: false)
-                scheduleAutoRetryIfEnabled(after: FaceIDOverlayController.shared.failureHoldDuration)
+                let retryDelay = FaceIDOverlayController.shared.failureHoldDuration
+                    + FaceIDOverlayController.shared.collapseAnimationDuration
+                    + .milliseconds(80)
+                scheduleAutoRetryIfEnabled(after: retryDelay)
             } else {
                 scheduleAutoRetryIfEnabled(after: headlessRetryDelay)
             }
@@ -350,7 +353,10 @@ final class NotchPulseFaceUnlockCoordinator {
             if showsUI {
                 FaceIDOverlayController.shared.finish(success: false)
                 statusMessage = "Face not recognized — hover the notch to try again."
-                scheduleAutoRetryIfEnabled(after: FaceIDOverlayController.shared.failureHoldDuration)
+                let retryDelay = FaceIDOverlayController.shared.failureHoldDuration
+                    + FaceIDOverlayController.shared.collapseAnimationDuration
+                    + .milliseconds(80)
+                scheduleAutoRetryIfEnabled(after: retryDelay)
             } else {
                 scheduleAutoRetryIfEnabled(after: headlessRetryDelay)
             }
@@ -359,7 +365,10 @@ final class NotchPulseFaceUnlockCoordinator {
             if showsUI {
                 FaceIDOverlayController.shared.finish(success: false)
                 statusMessage = "Couldn't confirm a live face — hover the notch to try again."
-                scheduleAutoRetryIfEnabled(after: FaceIDOverlayController.shared.failureHoldDuration)
+                let retryDelay = FaceIDOverlayController.shared.failureHoldDuration
+                    + FaceIDOverlayController.shared.collapseAnimationDuration
+                    + .milliseconds(80)
+                scheduleAutoRetryIfEnabled(after: retryDelay)
             } else {
                 scheduleAutoRetryIfEnabled(after: headlessRetryDelay)
             }
@@ -483,16 +492,20 @@ final class NotchPulseFaceUnlockCoordinator {
             lastFaceBoundingBox = result.face.normalizedBoundingBox
 
             // Fed regardless of match, so liveness stays a genuinely independent gate rather than one starved by recognition confidence.
+            // Skip feeding frames during `isLidWarmingUp` because LivenessEvaluator permanently latches deny cues —
+            // feeding overexposed cold-start frames would poison the latch and immediately deny once warm-up ends.
             var confirmingCue: LivenessCue?
-            if livenessEnabled {
+            if livenessEnabled && !isLidWarmingUp {
                 let snapshot = liveness.observe(livenessFrame)
                 switch snapshot.decision {
-                case .denied:
-                    // During lid opening grace period, ignore reflections/glare caused by moving angle
-                    if !isLidWarmingUp {
-                        lastOutcome = snapshot.decision.denialReason
-                        return .spoofSuspected
-                    }
+                case .denied(let cue):
+                    lastOutcome = snapshot.decision.denialReason
+                    NSLog("[FaceID-Coordinator] Liveness denied by %@ (level=%.3f, conf=%.2f): %@",
+                          cue.rawValue,
+                          snapshot.state(for: cue).reading.level,
+                          snapshot.state(for: cue).reading.confidence,
+                          snapshot.decision.denialReason ?? "unknown")
+                    return .spoofSuspected
                 case .confirmed(let cue):
                     livenessConfirmed = true
                     confirmingCue = cue
@@ -514,6 +527,10 @@ final class NotchPulseFaceUnlockCoordinator {
                 if !isLidWarmingUp && isQualityAcceptable {
                     consecutiveWrongFaceFrames += 1
                     if consecutiveWrongFaceFrames >= wrongFaceStreakThreshold {
+                        if let best = scored.first {
+                            NSLog("[FaceID-Coordinator] Face rejected (threshold=%.2f): centroid=%.3f frontal=%.3f maxSample=%.3f",
+                                  matchThreshold, best.centroidSimilarity, best.frontalSimilarity ?? -1, best.maxSampleSimilarity)
+                        }
                         return .consistentlyWrongFace
                     }
                 } else {
@@ -526,7 +543,7 @@ final class NotchPulseFaceUnlockCoordinator {
                 let livenessNote = livenessEnabled
                     ? (confirmingCue.map { "live via \($0.title)" } ?? "liveness clear")
                     : "liveness off"
-                lastOutcome = "Matched \(readyMatch.identity.name) at \(String(format: "%.3f", readyMatch.centroidSimilarity)), \(livenessNote)."
+                lastOutcome = "Matched \(readyMatch.identity.name) at \(String(format: "%.3f", readyMatch.bestTemplateSimilarity)), \(livenessNote)."
                 NSLog("[FaceID-Coordinator] Face matched! \(lastOutcome ?? ""). Injecting stored password...")
                 await pocController.injectStoredPassword(requireAuthoritativeLock: true)
                 await MainActor.run {

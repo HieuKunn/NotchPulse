@@ -69,9 +69,9 @@ enum NotchPulseLivenessScoring {
         let yaws = pairs.map(\.1)
         guard let minYaw = yaws.min(), let maxYaw = yaws.max() else { return .none }
         let yawRange = abs(atan(maxYaw) - atan(minYaw))
-        // Below ~12 degrees the predicted displacement is sub-pixel — matches
+        // Below ~7 degrees the predicted displacement is sub-pixel — matches
         // `GeometryTuning.minYawRangeDegrees`, which gates on the same underlying limit.
-        let minMeasurableRange: CGFloat = 12 * .pi / 180
+        let minMeasurableRange: CGFloat = 7 * .pi / 180
         guard yawRange > minMeasurableRange else { return .none }
 
         guard let correlation = pearsonCorrelation(pairs.map(\.0), pairs.map(\.1)) else { return .none }
@@ -117,11 +117,11 @@ enum NotchPulseLivenessScoring {
 
         let dipRatio = minEAR / baseline
         let recoveryRadius = 3
-        let openBefore = ears[..<minIndex].suffix(recoveryRadius).contains { $0 / baseline > 0.7 }
-        let openAfter = ears[(minIndex + 1)...].prefix(recoveryRadius).contains { $0 / baseline > 0.7 }
+        let openBefore = ears[..<minIndex].suffix(recoveryRadius).contains { $0 / baseline > 0.78 }
+        let openAfter = ears[(minIndex + 1)...].prefix(recoveryRadius).contains { $0 / baseline > 0.78 }
         let hasNeighborRecovery = minIndex > 0 && minIndex < ears.count - 1 && openBefore && openAfter
 
-        guard dipRatio < 0.65, hasNeighborRecovery else { return .none }
+        guard dipRatio < 0.74, hasNeighborRecovery else { return .none }
         return CueReading(level: 1, confidence: 1)
     }
 

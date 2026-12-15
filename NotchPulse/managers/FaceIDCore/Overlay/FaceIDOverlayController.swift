@@ -87,18 +87,18 @@ final class FaceIDOverlayController {
     /// Guards `primeWindowIfNeeded` so the extra render pass only happens on the first show.
     private var hasPrimedWindow = false
 
-    /// Matches the success asset duration (~1.22s) plus a short beat to read the final frame.
-    private let successHoldDuration: Duration = .milliseconds(1_700)
-    /// Non-private so FaceUnlockCoordinator's auto-retry can wait this out too (aligned with Glance so user can hover to retry).
-    let failureHoldDuration: Duration = .seconds(3.5)
+    /// Matches the success asset duration (~1.22s) with a crisp 60ms settle beat (no awkward ~0.5s freeze).
+    private let successHoldDuration: Duration = .milliseconds(1_280)
+    /// Matches the failure asset duration (~1.52s) with a crisp 80ms settle beat so the panel
+    /// collapses promptly after the shake animation finishes instead of freezing for 2+ seconds.
+    let failureHoldDuration: Duration = .milliseconds(1_600)
     /// Reads the same setting as `FaceUnlockCoordinator.scanWindowDuration` so
     /// the two separate timers expire together.
     private var scanTimeoutDuration: Duration {
         .seconds(NotchPulseFaceIDSettings.shared.faceDetectionSeconds)
     }
-    /// Long enough for the closing spring to fully settle before the window is
-    /// hidden/left closed — collapsing state too early made the window visibly pop away.
-    let collapseAnimationDuration: Duration = .milliseconds(700)
+    /// Long enough for the closing spring (`closeSpringResponse = 0.38s`) to settle cleanly before hiding.
+    let collapseAnimationDuration: Duration = .milliseconds(480)
 
     private init() {
         windowController.contentView = NSHostingView(rootView: FaceIDOverlayView(controller: self))
@@ -164,7 +164,7 @@ final class FaceIDOverlayController {
             return
         }
         Task { [weak self] in
-            try? await Task.sleep(for: self?.collapseAnimationDuration ?? .milliseconds(700))
+            try? await Task.sleep(for: self?.collapseAnimationDuration ?? .milliseconds(480))
             guard let self, !self.isArmed, self.phase == .closed else { return }
             self.windowController.hide()
         }

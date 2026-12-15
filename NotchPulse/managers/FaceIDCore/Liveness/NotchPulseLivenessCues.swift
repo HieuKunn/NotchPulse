@@ -87,12 +87,14 @@ enum LivenessMode: String, CaseIterable, Identifiable, Sendable {
 /// at/above `level`, and fires once it has counted `frames` of them within the scan.
 /// Seeded from real-device observation; retune from Face Lab.
 struct LivenessTuning: Equatable {
-    var glossLevel: Float = 0.04
-    var glossFrames: Int = 3
+    /// Tuned to block flat phone/tablet screen glare while ignoring normal straight-on
+    /// screen light reflection off forehead/glasses.
+    var glossLevel: Float = 0.18
+    var glossFrames: Int = 4
 
-    /// Deliberately lower than `glossLevel` — the device rectangle detector was already
-    /// the one signal proven reliable in real-device testing.
-    var deviceLevel: Float = 0.15
+    /// A handheld phone/tablet displaying a spoofed face covers most of the face bounding box
+    /// (~65%-100%); 0.45 catches real device bezels while preventing room-edge false positives.
+    var deviceLevel: Float = 0.45
     var deviceFrames: Int = 3
 
     /// Not the 0.5 you might expect: real-world Vision jitter alone measures ~0.21-0.46
@@ -278,9 +280,9 @@ enum NotchPulseLivenessCues {
     /// so it's gated by how concentrated that glare is.
     nonisolated static func glossGlare(_ frame: LivenessFrame?) -> CueReading {
         guard let glare = frame?.glare else { return .none }
-        let fractionScore = ramp(glare.specularFraction, floor: 0.01, ceiling: 0.08)
-        let clusterFactor = ramp(glare.specularClusterRatio, floor: 0.3, ceiling: 1.0)
-        let level = fractionScore * (0.3 + 0.7 * clusterFactor)
+        let fractionScore = ramp(glare.specularFraction, floor: 0.025, ceiling: 0.10)
+        let clusterFactor = ramp(glare.specularClusterRatio, floor: 0.35, ceiling: 0.90)
+        let level = fractionScore * (0.15 + 0.85 * clusterFactor)
         // Below ~50 native px of face there isn't enough detail to tell a
         // glare blob from a bright patch; ramps to full trust by ~130px.
         let confidence = ramp(Float(glare.cropPixelWidth), floor: 50, ceiling: 130)

@@ -36,16 +36,31 @@ enum NotchPulseDeviceBezelDetector {
         else { return .none }
 
         let imageSize = CGSize(width: image.width, height: image.height)
-        let candidates = results.map { NotchPulseFaceDetector.convertToImageSpace($0.boundingBox, imageSize: imageSize) }
-        // Largest candidate is assumed to be the device itself, not a smaller qualifying detail.
-        guard let largest = candidates.max(by: { $0.width * $0.height < $1.width * $1.height }) else {
+        let faceArea = faceBoundingBox.width * faceBoundingBox.height
+        guard faceArea > 0 else { return .none }
+
+        // Filter out room-scale background rectangles (windows, doors, wall panels, large monitors)
+        // that span almost the whole frame or dwarf the face, and pick the candidate with the
+        // highest face overlap (a handheld phone/tablet displaying the face).
+        let candidates = results
+            .map { NotchPulseFaceDetector.convertToImageSpace($0.boundingBox, imageSize: imageSize) }
+            .filter { rect in
+                let widthRatio = rect.width / max(imageSize.width, 1)
+                let heightRatio = rect.height / max(imageSize.height, 1)
+                let rectArea = rect.width * rect.height
+                return widthRatio < 0.85 && heightRatio < 0.85 && rectArea <= faceArea * 12.0
+            }
+
+        guard let best = candidates.max(by: { lhs, rhs in
+            let lInt = lhs.intersection(faceBoundingBox)
+            let rInt = rhs.intersection(faceBoundingBox)
+            return (lInt.width * lInt.height) < (rInt.width * rInt.height)
+        }) else {
             return .none
         }
 
-        let faceArea = faceBoundingBox.width * faceBoundingBox.height
-        guard faceArea > 0 else { return DeviceBezelObservation(rectangle: largest, faceOverlapFraction: nil) }
-        let intersection = largest.intersection(faceBoundingBox)
+        let intersection = best.intersection(faceBoundingBox)
         let overlap = (intersection.width * intersection.height) / faceArea
-        return DeviceBezelObservation(rectangle: largest, faceOverlapFraction: overlap)
+        return DeviceBezelObservation(rectangle: best, faceOverlapFraction: overlap)
     }
 }
