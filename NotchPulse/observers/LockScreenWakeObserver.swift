@@ -237,11 +237,12 @@ final class LockScreenWakeObserver: ObservableObject {
         // 5. Listen for music state changes to show/hide lock screen window dynamically (deferred to prevent dispatch_once init deadlocks)
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            Publishers.Merge4(
+            Publishers.Merge5(
                 MusicManager.shared.$isPlaying.map { _ in () },
                 MusicManager.shared.$songTitle.map { _ in () },
                 MusicManager.shared.$bundleIdentifier.map { _ in () },
-                Defaults.publisher(.enableLockScreenPlayer).map { _ in () }
+                Defaults.publisher(.enableLockScreenPlayer).map { _ in () },
+                Defaults.publisher(.enableMediaFeature).map { _ in () }
             )
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -258,7 +259,7 @@ final class LockScreenWakeObserver: ObservableObject {
         // visibility debounce can hide the player during that transition.
         let actuallyLocked = NotchPulseLockMonitor.isScreenActuallyLocked()
         guard isScreenLocked || actuallyLocked else { return false }
-        guard Defaults[.enableLockScreenPlayer] else { return false }
+        guard Defaults[.enableMediaFeature], Defaults[.enableLockScreenPlayer] else { return false }
         let title = MusicManager.shared.songTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty && title != "I'm Handsome" else { return false }
         return true
@@ -273,15 +274,14 @@ final class LockScreenWakeObserver: ObservableObject {
         if shouldShow {
             LockScreenMediaWindow.shared.show()
         } else {
-            if immediately || (!isScreenLocked && !NotchPulseLockMonitor.isScreenActuallyLocked()) {
+            if immediately || !Defaults[.enableMediaFeature] || !Defaults[.enableLockScreenPlayer] || (!isScreenLocked && !NotchPulseLockMonitor.isScreenActuallyLocked()) {
                 LockScreenMediaWindow.shared.hideImmediately()
             } else {
                 // Debounce hide by 2.0s to prevent window tear-down / flashing during inter-track transitions
                 hideDebounceTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(2000))
                     guard !Task.isCancelled, let self = self else { return }
-                    if !self.shouldShowLockScreenMedia()
-                        && !NotchPulseLockMonitor.isScreenActuallyLocked() {
+                    if !self.shouldShowLockScreenMedia() {
                         LockScreenMediaWindow.shared.hide()
                     }
                 }

@@ -75,6 +75,9 @@ enum UnlockTrigger: String, CaseIterable, Identifiable {
         case .onSpace: return "space"
         }
     }
+
+    /// Triggers exposed in Settings UI (`onLock` never auto-scans; lock screen always waits for hover).
+    static let selectableCases: [UnlockTrigger] = [.onWake, .onSpace]
 }
 
 @Observable
@@ -156,15 +159,20 @@ final class NotchPulseFaceIDSettings {
     /// setter refuses to store an empty set (see `UnlockTrigger`).
     var unlockTriggers: Set<UnlockTrigger> {
         didSet {
-            // Belt-and-braces behind the picker's own min-one rule. This
-            // reassignment re-enters didSet once, then terminates since the
-            // corrected value is never itself empty.
+            // Filter out legacy `.onLock` and keep at least one active trigger.
+            let sanitized = unlockTriggers.intersection(Self.allowedTriggers)
+            if sanitized != unlockTriggers {
+                unlockTriggers = sanitized.isEmpty ? [.onWake] : sanitized
+                return
+            }
             if unlockTriggers.isEmpty {
                 unlockTriggers = oldValue.isEmpty ? [.onWake] : oldValue
+                return
             }
             defaults.set(unlockTriggers.map(\.rawValue), forKey: Key.unlockTriggers)
         }
     }
+    private static let allowedTriggers = Set(UnlockTrigger.selectableCases)
     var retryOnHover: Bool {
         didSet { defaults.set(retryOnHover, forKey: Key.retryOnHover) }
     }
@@ -271,7 +279,8 @@ final class NotchPulseFaceIDSettings {
             .compactMap { raw -> UnlockTrigger? in
                 // "onActivity" was merged into "onWake"; keep old installs working.
                 if raw == "onActivity" { return .onWake }
-                return UnlockTrigger(rawValue: raw)
+                let trigger = UnlockTrigger(rawValue: raw)
+                return trigger == .onLock ? nil : trigger
             }
         unlockTriggers = storedTriggers.map(Set.init).flatMap { $0.isEmpty ? nil : $0 }
             ?? [.onWake]

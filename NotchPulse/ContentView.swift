@@ -33,6 +33,7 @@ struct ContentView: View {
     @Namespace var albumArtNamespace
 
     @Default(.useMusicVisualizer) var useMusicVisualizer
+    @Default(.enableMediaFeature) var enableMediaFeature
     @Default(.appLanguage) var appLanguage
 
     @Default(.notchStyle) var notchStyle
@@ -107,7 +108,7 @@ struct ContentView: View {
 
         var chinWidth: CGFloat = isDynamicIsland ? compactDynamicIslandWidth : vm.closedNotchSize.width // Always match notch width or compact island
 
-        let isMediaPlaying = Defaults[.enableMediaFeature] && (!coordinator.expandingView.show || coordinator.expandingView.type == .music)
+        let isMediaPlaying = enableMediaFeature && (!coordinator.expandingView.show || coordinator.expandingView.type == .music)
             && vm.notchState == .closed && musicManager.isPlaying && !musicManager.songTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && coordinator.musicLiveActivityEnabled
 
@@ -133,7 +134,7 @@ struct ContentView: View {
                 let defaultHUDWidth = max(minDefaultHUDWidth, isDynamicIsland ? 260 : 250) + gestureProgress
                 chinWidth = isMediaPlaying ? max(mediaWidth, defaultHUDWidth) : defaultHUDWidth
             }
-        } else if coordinator.sneakPeek.show && coordinator.sneakPeek.type == .music && Defaults[.sneakPeekStyles] == .standard && vm.notchState == .closed {
+        } else if enableMediaFeature && coordinator.sneakPeek.show && coordinator.sneakPeek.type == .music && Defaults[.sneakPeekStyles] == .standard && vm.notchState == .closed {
             let minDefaultMusicWidth = (isDynamicIsland && !hasPhysicalNotch) ? 260 : (vm.closedNotchSize.width + 80)
             let defaultMusicWidth = max(minDefaultMusicWidth, isDynamicIsland ? 260 : 250) + gestureProgress
             chinWidth = isMediaPlaying ? max(mediaWidth, defaultMusicWidth) : defaultMusicWidth
@@ -177,7 +178,7 @@ struct ContentView: View {
         guard coordinator.sneakPeek.show && vm.notchState == .closed else { return false }
         if coordinator.sneakPeek.type == .battery { return false }
         if coordinator.sneakPeek.type == .music {
-            return Defaults[.sneakPeekStyles] == .standard
+            return enableMediaFeature && Defaults[.sneakPeekStyles] == .standard
         }
         return !Defaults[.inlineHUD]
     }
@@ -565,7 +566,7 @@ struct ContentView: View {
                                 InlineHUD(type: $coordinator.sneakPeek.type, value: $coordinator.sneakPeek.value, icon: $coordinator.sneakPeek.icon, hoverAnimation: $isHovering, gestureProgress: $gestureProgress)
                                     .frame(maxWidth: .infinity, alignment: .center)
                                     .transition(.opacity)
-                            } else if !isEffectivelyLocked && Defaults[.enableMediaFeature] && (!coordinator.expandingView.show || coordinator.expandingView.type == .music) && vm.notchState == .closed && musicManager.isPlaying && !musicManager.songTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && coordinator.musicLiveActivityEnabled {
+                            } else if !isEffectivelyLocked && enableMediaFeature && (!coordinator.expandingView.show || coordinator.expandingView.type == .music) && vm.notchState == .closed && musicManager.isPlaying && !musicManager.songTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && coordinator.musicLiveActivityEnabled {
                                 MusicLiveActivity()
                                     .frame(maxWidth: (isDynamicIsland && !hasPhysicalNotch && isDefaultHUDActive) ? .infinity : nil, alignment: .center)
                                     .transition(.opacity)
@@ -608,7 +609,7 @@ struct ContentView: View {
                             .padding(.horizontal, (isDynamicIsland && !hasPhysicalNotch) ? 14 : 18)
                         }
                         // Old sneak peek music
-                        else if coordinator.sneakPeek.type == .music {
+                        else if enableMediaFeature && coordinator.sneakPeek.type == .music {
                             if vm.notchState == .closed && Defaults[.sneakPeekStyles] == .standard {
                                 HStack(alignment: .center, spacing: 8) {
                                     Image(systemName: "music.note")

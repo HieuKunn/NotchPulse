@@ -34,6 +34,13 @@ class MusicManager: ObservableObject {
     private var debounceIdleTask: Task<Void, Never>?
     private var lastTogglePlayTime: Date = .distantPast
     private var lastTrackChangeTime: Date = .distantPast
+    /// Short optimistic-UI guard so in-flight MediaRemote packets from before a user Play/Pause click
+    /// cannot bounce `isPlaying` backwards before the command's own confirmation arrives.
+    private var pendingPlayStateOverride: (targetIsPlaying: Bool, expiresAt: Date)?
+    private var playStateReconcileTask: Task<Void, Never>?
+    /// Raw artwork bytes last received from the active controller (before `optimizeArtwork` re-encoding),
+    /// preventing false `artworkChanged == true` on every Play/Pause notification.
+    private var lastRawArtworkData: Data? = nil
 
     // Helper to check if macOS has removed support for NowPlayingController
     public private(set) var isNowPlayingDeprecated: Bool = false
@@ -129,6 +136,21 @@ class MusicManager: ObservableObject {
             }
             .store(in: &cancellables)
 
+        // Listen for enable/disable of the Media feature so turning it OFF cleanly stops
+        // the MediaRemote adapter process and turning it ON immediately restores live tracking.
+        Defaults.publisher(.enableMediaFeature, options: [])
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] change in
+                guard let self else { return }
+                if change.newValue {
+                    self.setActiveControllerBasedOnPreference()
+                    self.forceUpdate()
+                } else {
+                    self.teardownActiveControllerAndReset()
+                }
+            }
+            .store(in: &cancellables)
+
         // Keep music volume synchronized with active system output volume
         VolumeManager.shared.$rawVolume
             .receive(on: DispatchQueue.main)
@@ -180,6 +202,9 @@ class MusicManager: ObservableObject {
         artworkRepollTask?.cancel()
         artworkRepollTask = nil
         debounceIdleTask?.cancel()
+        playStateReconcileTask?.cancel()
+        playStateReconcileTask = nil
+        pendingPlayStateOverride = nil
         emptyTitleVerificationTask?.cancel()
         emptyTitleVerificationTask = nil
         cancellables.removeAll()
@@ -323,7 +348,35 @@ class MusicManager: ObservableObject {
         return newController
     }
 
+    @MainActor
+    private func teardownActiveControllerAndReset() {
+        if let oldController = activeController {
+            oldController.setUIActive(false)
+            controllerCancellables.removeAll()
+            activeController = nil
+        }
+        currentControllerType = nil
+        pendingPlayStateOverride = nil
+        playStateReconcileTask?.cancel()
+        playStateReconcileTask = nil
+        lastRawArtworkData = nil
+        if coordinator.sneakPeek.show && coordinator.sneakPeek.type == .music {
+            coordinator.toggleSneakPeek(status: false, type: .music)
+        }
+        if coordinator.expandingView.show && coordinator.expandingView.type == .music {
+            coordinator.dismissExpandingView(animated: false)
+        }
+        resetToIdle()
+    }
+
     private func setActiveControllerBasedOnPreference() {
+        guard Defaults[.enableMediaFeature] else {
+            Task { @MainActor in
+                self.teardownActiveControllerAndReset()
+            }
+            return
+        }
+
         let preferredType = Defaults[.mediaController]
         print("Preferred Media Controller: \(preferredType)")
 
@@ -416,20 +469,34 @@ class MusicManager: ObservableObject {
         emptyTitleVerificationTask?.cancel()
         emptyTitleVerificationTask = nil
 
-        // Track playback state changes (playing/paused)
-        self.lastIsPlaying = state.isPlaying
+        // Track playback state changes (playing/paused) with optimistic-override guard so
+        // in-flight packets from before a user Play/Pause click cannot flicker the button backwards.
+        var effectiveIsPlaying = state.isPlaying
+        if let pending = self.pendingPlayStateOverride {
+            if state.isPlaying == pending.targetIsPlaying {
+                self.pendingPlayStateOverride = nil
+                self.playStateReconcileTask?.cancel()
+                self.playStateReconcileTask = nil
+            } else if Date() < pending.expiresAt {
+                effectiveIsPlaying = pending.targetIsPlaying
+            } else {
+                self.pendingPlayStateOverride = nil
+            }
+        }
 
-        if state.isPlaying != self.isPlaying {
-            NSLog("Playback state changed: \(state.isPlaying ? "Playing" : "Paused")")
+        self.lastIsPlaying = effectiveIsPlaying
+
+        if effectiveIsPlaying != self.isPlaying {
+            NSLog("Playback state changed: \(effectiveIsPlaying ? "Playing" : "Paused")")
             withAnimation(.smooth) {
-                self.isPlaying = state.isPlaying
-                self.updateIdleState(state: state.isPlaying)
+                self.isPlaying = effectiveIsPlaying
+                self.updateIdleState(state: effectiveIsPlaying)
             }
 
-            if state.isPlaying && !state.title.isEmpty && !state.artist.isEmpty {
+            if effectiveIsPlaying && !state.title.isEmpty && !state.artist.isEmpty {
                 self.updateSneakPeek()
             }
-        } else if self.isPlayerIdle && state.isPlaying {
+        } else if self.isPlayerIdle && effectiveIsPlaying {
             withAnimation(.smooth) {
                 self.isPlayerIdle = false
             }
@@ -444,9 +511,11 @@ class MusicManager: ObservableObject {
         let albumChanged = state.album != self.lastArtworkAlbum
         let bundleChanged = state.bundleIdentifier != self.lastArtworkBundleIdentifier
 
-        // Check for artwork changes: only treat as artwork change if embedded artwork differs, or if title/artist/bundle switched, or if artwork is currently missing
+        // Compare raw incoming artwork bytes against `lastRawArtworkData` (NOT the re-encoded `self.artworkData`)
+        // so repeated Play/Pause notifications carrying identical artwork never trigger false flips or lyric re-fetches.
         let needsArtwork = (self.artworkData == nil || self.usingAppIconForArtwork) && !state.title.isEmpty
-        let artworkChanged = (state.artwork != nil && state.artwork != self.artworkData) || (titleChanged || artistChanged || bundleChanged) || needsArtwork
+        let rawArtworkChanged = state.artwork != nil && state.artwork != self.lastRawArtworkData
+        let artworkChanged = rawArtworkChanged || (titleChanged || artistChanged || bundleChanged) || needsArtwork
         let hasContentChange = titleChanged || artistChanged || albumChanged || artworkChanged || bundleChanged
 
         // Immediately synchronize track metadata with active playback state
@@ -480,6 +549,7 @@ class MusicManager: ObservableObject {
                 self.artworkRepollTask?.cancel()
                 self.artworkRepollTask = nil
                 self.artworkData = nil
+                self.lastRawArtworkData = nil
                 self.usingAppIconForArtwork = false
                 self.updateAlbumArt(newAlbumArt: defaultImage)
             }
@@ -489,6 +559,7 @@ class MusicManager: ObservableObject {
                 self.artworkRepollTask?.cancel()
                 self.artworkRepollTask = nil
                 self.usingAppIconForArtwork = false
+                self.lastRawArtworkData = artwork
                 let optimized = UniversalArtworkResolver.shared.optimizeArtwork(artwork, maxDimension: 1200)
                 self.artworkData = optimized
                 self.updateArtwork(optimized)
@@ -593,13 +664,14 @@ class MusicManager: ObservableObject {
         }
 
         // Position and timestamp are one time base and must be replaced together.
-        // Thresholding small corrections while still replacing the timestamp made
-        // the UI jump backwards on pause and drift after repeated notifications.
-        self.elapsedTime = state.duration > 0
-            ? min(max(0, state.currentTime), state.duration)
-            : max(0, state.currentTime)
-        self.timestampDate = state.lastUpdated == .distantPast ? Date() : state.lastUpdated
-        self.playbackRate = state.isPlaying
+        // When an optimistic Play/Pause override is active, keep the frozen/resumed timeline consistent.
+        if self.pendingPlayStateOverride == nil {
+            self.elapsedTime = state.duration > 0
+                ? min(max(0, state.currentTime), state.duration)
+                : max(0, state.currentTime)
+            self.timestampDate = state.lastUpdated == .distantPast ? Date() : state.lastUpdated
+        }
+        self.playbackRate = effectiveIsPlaying
             ? (state.playbackRate > 0 ? state.playbackRate : (wasPlaying && self.playbackRate > 0 ? self.playbackRate : 1))
             : 0
         
@@ -1140,6 +1212,11 @@ class MusicManager: ObservableObject {
         self.bundleIdentifier = nil
         self.albumArt = defaultImage
         self.artworkData = nil
+        self.lastRawArtworkData = nil
+        self.lastArtworkTitle = ""
+        self.lastArtworkArtist = ""
+        self.lastArtworkAlbum = ""
+        self.lastArtworkBundleIdentifier = nil
         self.isPlaying = false
         self.playbackRate = 0
         self.isPlayerIdle = true
@@ -1197,57 +1274,50 @@ class MusicManager: ObservableObject {
         togglePlay()
     }
 
-    func play() {
+    @MainActor
+    private func applyOptimisticPlayState(_ targetIsPlaying: Bool) {
+        let now = Date()
+        let currentPos = estimatedPlaybackPosition(at: now)
+        self.pendingPlayStateOverride = (targetIsPlaying, now.addingTimeInterval(0.65))
+        self.elapsedTime = currentPos
+        self.timestampDate = now
+        self.playbackRate = targetIsPlaying ? 1 : 0
         withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
-            self.isPlaying = true
-            self.updateIdleState(state: true)
+            self.isPlaying = targetIsPlaying
+            self.updateIdleState(state: targetIsPlaying)
         }
+        self.playStateReconcileTask?.cancel()
+        self.playStateReconcileTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled, let self, self.pendingPlayStateOverride != nil else { return }
+            self.pendingPlayStateOverride = nil
+            self.forceUpdate()
+        }
+    }
+
+    func play() {
+        applyOptimisticPlayState(true)
         Task {
             if let activeController = activeController {
                 await activeController.play()
             } else {
                 let ok = await NowPlayingController.sendUniversalCommand("send", arg: "0")
                 if !ok {
-                    if NotchPulseLockMonitor.isScreenActuallyLocked() {
-                        NowPlayingController.postMediaKeyEvent(for: 0)
-                    } else {
-                        let bundleID = bundleIdentifier ?? ""
-                        if bundleID == "com.apple.Music" {
-                            try? await AppleScriptHelper.executeVoid("tell application \"Music\" to play")
-                        } else if bundleID == "com.spotify.client" {
-                            try? await AppleScriptHelper.executeVoid("tell application \"Spotify\" to play")
-                        } else {
-                            NowPlayingController.postMediaKeyEvent(for: 0)
-                        }
-                    }
+                    NowPlayingController.postMediaKeyEvent(for: 0)
                 }
             }
         }
     }
 
     func pause() {
-        withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
-            self.isPlaying = false
-            self.updateIdleState(state: false)
-        }
+        applyOptimisticPlayState(false)
         Task {
             if let activeController = activeController {
                 await activeController.pause()
             } else {
                 let ok = await NowPlayingController.sendUniversalCommand("send", arg: "1")
                 if !ok {
-                    if NotchPulseLockMonitor.isScreenActuallyLocked() {
-                        NowPlayingController.postMediaKeyEvent(for: 1)
-                    } else {
-                        let bundleID = bundleIdentifier ?? ""
-                        if bundleID == "com.apple.Music" {
-                            try? await AppleScriptHelper.executeVoid("tell application \"Music\" to pause")
-                        } else if bundleID == "com.spotify.client" {
-                            try? await AppleScriptHelper.executeVoid("tell application \"Spotify\" to pause")
-                        } else {
-                            NowPlayingController.postMediaKeyEvent(for: 1)
-                        }
-                    }
+                    NowPlayingController.postMediaKeyEvent(for: 1)
                 }
             }
         }
@@ -1298,28 +1368,15 @@ class MusicManager: ObservableObject {
         let now = Date()
         guard now.timeIntervalSince(lastTogglePlayTime) > 0.20 else { return }
         lastTogglePlayTime = now
-        withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
-            self.isPlaying.toggle()
-            self.updateIdleState(state: self.isPlaying)
-        }
+        let targetIsPlaying = !self.isPlaying
+        applyOptimisticPlayState(targetIsPlaying)
         Task {
             if let activeController = activeController {
                 await activeController.togglePlay()
             } else {
                 let ok = await NowPlayingController.sendUniversalCommand("send", arg: "2")
                 if !ok {
-                    if NotchPulseLockMonitor.isScreenActuallyLocked() {
-                        NowPlayingController.postMediaKeyEvent(for: 2)
-                    } else {
-                        let bundleID = bundleIdentifier ?? ""
-                        if bundleID == "com.apple.Music" {
-                            try? await AppleScriptHelper.executeVoid("tell application \"Music\" to playpause")
-                        } else if bundleID == "com.spotify.client" {
-                            try? await AppleScriptHelper.executeVoid("tell application \"Spotify\" to playpause")
-                        } else {
-                            NowPlayingController.postMediaKeyEvent(for: 2)
-                        }
-                    }
+                    NowPlayingController.postMediaKeyEvent(for: 2)
                 }
             }
         }

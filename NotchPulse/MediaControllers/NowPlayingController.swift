@@ -483,10 +483,10 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
         }
 
         process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        // MediaRemote already coalesces its own notifications. Adding an adapter
-        // debounce makes play/pause and position changes visibly lag behind the
-        // source application, so consume every event as soon as it is emitted.
-        process.arguments = [paths.script, paths.framework, "stream", "--no-diff"]
+        // Coalesce 10-20ms multi-event bursts emitted by WebKit/MediaRemote on Play/Pause
+        // (e.g. transient `playing=false, elapsed=0` followed 2ms later by `rate=0, elapsed=40.3`)
+        // into one clean atomic state while keeping latency imperceptible (60ms).
+        process.arguments = [paths.script, paths.framework, "stream", "--no-diff", "--debounce=60"]
         
         let pipeHandler = JSONLinesPipeHandler()
         process.standardOutput = await pipeHandler.getPipe()
@@ -690,9 +690,7 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
             newPlaybackState.playbackRate = 0
         }
 
-        if let elapsedTime = payload.elapsedTime {
-            newPlaybackState.currentTime = elapsedTime
-        } else if !titleHasChanged && !bundleChanged {
+        let previousElapsed: Double = {
             let previousTimestamp = self.playbackState.lastUpdated
             let canAdvance = self.playbackState.isPlaying
                 && self.playbackState.playbackRate > 0
@@ -700,11 +698,28 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
             let elapsedSinceUpdate = canAdvance
                 ? max(0, receivedAt.timeIntervalSince(previousTimestamp))
                 : 0
-            let estimatedTime = self.playbackState.currentTime
+            let estimated = self.playbackState.currentTime
                 + (self.playbackState.playbackRate * elapsedSinceUpdate)
-            newPlaybackState.currentTime = newPlaybackState.duration > 0
-                ? min(max(0, estimatedTime), newPlaybackState.duration)
-                : max(0, estimatedTime)
+            return newPlaybackState.duration > 0
+                ? min(max(0, estimated), newPlaybackState.duration)
+                : max(0, estimated)
+        }()
+
+        // Guard against stale `elapsedTime` emitted by WebKit/MediaRemote at the exact instant of Pause
+        // (MediaRemote first fires `playing=false` while `playbackRate` is still `> 0` and `elapsedTime` is still
+        // the old pre-pause anchor or `0`, then 10–60ms later flushes `playbackRate=0` with the real paused position).
+        if let elapsedTime = payload.elapsedTime {
+            let isStalePauseAnchor = !trackOrAppChanged
+                && !newPlaybackState.isPlaying
+                && (((payload.playbackRate ?? 0) > 0 && previousElapsed > 0)
+                    || (elapsedTime == 0 && previousElapsed > 1.0))
+            if isStalePauseAnchor {
+                newPlaybackState.currentTime = previousElapsed
+            } else {
+                newPlaybackState.currentTime = elapsedTime
+            }
+        } else if !titleHasChanged && !bundleChanged {
+            newPlaybackState.currentTime = previousElapsed
         } else {
             newPlaybackState.currentTime = 0
         }
@@ -731,7 +746,7 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
             newPlaybackState.artwork = Data(
                 base64Encoded: artworkDataString.trimmingCharacters(in: .whitespacesAndNewlines)
             )
-        } else if !trackOrAppChanged && diff {
+        } else if !trackOrAppChanged && self.playbackState.artwork != nil {
             newPlaybackState.artwork = self.playbackState.artwork
         } else {
             newPlaybackState.artwork = nil

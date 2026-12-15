@@ -428,6 +428,9 @@ struct NotchHomeView: View {
     @ObservedObject var webcamManager = WebcamManager.shared
     @ObservedObject var coordinator = NotchPulseViewCoordinator.shared
     @Default(.notchOpenWidth) private var notchOpenWidth
+    @Default(.enableMediaFeature) private var enableMediaFeature
+    @Default(.showCalendar) private var showCalendar
+    @Default(.showMirror) private var showMirror
     let albumArtNamespace: Namespace.ID
 
     var body: some View {
@@ -438,7 +441,7 @@ struct NotchHomeView: View {
     }
 
     private var shouldShowCamera: Bool {
-        Defaults[.showMirror] && webcamManager.cameraAvailable && vm.isCameraExpanded
+        showMirror && webcamManager.cameraAvailable && vm.isCameraExpanded
     }
 
     private var isDynamicIsland: Bool {
@@ -447,8 +450,8 @@ struct NotchHomeView: View {
 
     @ViewBuilder
     private func mainContent(totalWidth: CGFloat) -> some View {
-        let isMediaVisible = Defaults[.enableMediaFeature]
-        let isCalendarVisible = Defaults[.showCalendar]
+        let isMediaVisible = enableMediaFeature
+        let isCalendarVisible = showCalendar
         let isCameraVisible = shouldShowCamera
         let isCalendarFullPage = isCalendarVisible && vm.customOpenHeight != nil
 

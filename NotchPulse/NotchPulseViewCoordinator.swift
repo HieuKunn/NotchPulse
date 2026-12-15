@@ -289,7 +289,7 @@ class NotchPulseViewCoordinator: ObservableObject {
         value: CGFloat = 0,
         browser: BrowserType = .chromium
     ) {
-        if status && (MusicManager.shared.isUIActive || !Defaults[.enableMediaFeature]) {
+        if status && type == .music && (MusicManager.shared.isUIActive || !Defaults[.enableMediaFeature]) {
             return
         }
         expandingViewTask?.cancel()
