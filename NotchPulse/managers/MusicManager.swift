@@ -53,6 +53,10 @@ class MusicManager: ObservableObject {
     @Published var songTitle: String = ""
     @Published var artistName: String = ""
     @Published var albumArt: NSImage = defaultImage
+    /// 256px Retina-downsampled artwork for Closed Notch, Open Notch, and Lock Screen Compact card.
+    @Published var albumArtThumbnail: NSImage = defaultImage
+    /// 128px lightweight artwork for multi-display Lock Screen blurred ambient backdrops.
+    @Published var albumArtBackdrop: NSImage = defaultImage
     @Published var isPlaying = false
     @Published var album: String = ""
     @Published var isPlayerIdle: Bool = true
@@ -1035,8 +1039,9 @@ class MusicManager: ObservableObject {
     func currentLyricIndex(at elapsed: Double) -> Int? {
         guard !syncedLyrics.isEmpty else { return nil }
         
-        // Lyrics display delay: lyrics lag 0.5s behind playback (applies to every media surface)
-        let calibratedElapsed = elapsed - 0.5
+        // Compensate subtly (+0.15s) for TimelineView 0.1s tick + 0.28s lyric transition
+        // so the highlighted line lands right on the vocal beat with zero lag.
+        let calibratedElapsed = elapsed + 0.15
         
         // If before the first lyric line:
         if calibratedElapsed < syncedLyrics[0].time {
@@ -1102,28 +1107,37 @@ class MusicManager: ObservableObject {
         DispatchQueue.main.async(execute: workItem)
     }
 
+    private static func decodeThumbnail(from source: CGImageSource, maxPixelSize: CGFloat) -> NSImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        let pointWidth = CGFloat(cgImage.width) / 2.0
+        let pointHeight = CGFloat(cgImage.height) / 2.0
+        return NSImage(cgImage: cgImage, size: NSSize(width: pointWidth, height: pointHeight))
+    }
+
     private func updateArtwork(_ artworkData: Data) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
 
             if let source = CGImageSourceCreateWithData(artworkData as CFData, nil),
-               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, [
-                   kCGImageSourceCreateThumbnailFromImageAlways: true,
-                   kCGImageSourceThumbnailMaxPixelSize: 1200,
-                   kCGImageSourceCreateThumbnailWithTransform: true
-               ] as CFDictionary) {
-                // Display at 2x Retina backing scale
-                let pointWidth = CGFloat(cgImage.width) / 2.0
-                let pointHeight = CGFloat(cgImage.height) / 2.0
-                let artworkImage = NSImage(cgImage: cgImage, size: NSSize(width: pointWidth, height: pointHeight))
+               let fullImage = Self.decodeThumbnail(from: source, maxPixelSize: 1200) {
+                let thumbImage = Self.decodeThumbnail(from: source, maxPixelSize: 256) ?? fullImage
+                let backdropImage = Self.decodeThumbnail(from: source, maxPixelSize: 128) ?? thumbImage
                 DispatchQueue.main.async { [weak self] in
                     self?.usingAppIconForArtwork = false
-                    self?.updateAlbumArt(newAlbumArt: artworkImage)
+                    self?.updateAlbumArt(newAlbumArt: fullImage, thumbnail: thumbImage, backdrop: backdropImage)
                 }
             } else if let artworkImage = NSImage(data: artworkData) {
                 DispatchQueue.main.async { [weak self] in
                     self?.usingAppIconForArtwork = false
-                    self?.updateAlbumArt(newAlbumArt: artworkImage)
+                    self?.updateAlbumArt(newAlbumArt: artworkImage, thumbnail: artworkImage, backdrop: artworkImage)
                 }
             }
         }
@@ -1151,10 +1165,16 @@ class MusicManager: ObservableObject {
 
     private var workItem: DispatchWorkItem?
 
-    func updateAlbumArt(newAlbumArt: NSImage) {
+    func updateAlbumArt(
+        newAlbumArt: NSImage,
+        thumbnail: NSImage? = nil,
+        backdrop: NSImage? = nil
+    ) {
         workItem?.cancel()
         withAnimation(.smooth) {
             self.albumArt = newAlbumArt
+            self.albumArtThumbnail = thumbnail ?? newAlbumArt
+            self.albumArtBackdrop = backdrop ?? thumbnail ?? newAlbumArt
             self.calculateAverageColor()
         }
     }
@@ -1211,6 +1231,8 @@ class MusicManager: ObservableObject {
         self.album = ""
         self.bundleIdentifier = nil
         self.albumArt = defaultImage
+        self.albumArtThumbnail = defaultImage
+        self.albumArtBackdrop = defaultImage
         self.artworkData = nil
         self.lastRawArtworkData = nil
         self.lastArtworkTitle = ""
@@ -1249,7 +1271,7 @@ class MusicManager: ObservableObject {
     }
 
     func calculateAverageColor() {
-        albumArt.averageColor { [weak self] color in
+        albumArtBackdrop.averageColor { [weak self] color in
             DispatchQueue.main.async {
                 withAnimation(.smooth) {
                     self?.avgColor = color ?? .white
@@ -1581,12 +1603,12 @@ public final class UniversalArtworkResolver {
             kCGImageSourceCreateThumbnailWithTransform: true
         ]
 
-        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) else {
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return data
         }
 
         let bitmap = NSBitmapImageRep(cgImage: cgImage)
-        if let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.80]) {
+        if let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.88]) {
             return jpeg
         }
         return data

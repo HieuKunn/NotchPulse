@@ -484,9 +484,8 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
 
         process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
         // Coalesce 10-20ms multi-event bursts emitted by WebKit/MediaRemote on Play/Pause
-        // (e.g. transient `playing=false, elapsed=0` followed 2ms later by `rate=0, elapsed=40.3`)
-        // into one clean atomic state while keeping latency imperceptible (60ms).
-        process.arguments = [paths.script, paths.framework, "stream", "--no-diff", "--debounce=60"]
+        // into one clean atomic state while using --micros for exact sub-millisecond timestamps.
+        process.arguments = [paths.script, paths.framework, "stream", "--no-diff", "--debounce=60", "--micros"]
         
         let pipeHandler = JSONLinesPipeHandler()
         process.standardOutput = await pipeHandler.getPipe()
@@ -511,7 +510,7 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
         await Task.detached(priority: .userInitiated) { () -> NowPlayingUpdate? in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-            proc.arguments = [paths.script, paths.framework, "get"]
+            proc.arguments = [paths.script, paths.framework, "get", "--micros"]
             let outPipe = Pipe()
             proc.standardOutput = outPipe
             proc.standardError = Pipe()
@@ -543,7 +542,7 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
             payload.playing == nil &&
             payload.bundleIdentifier == nil &&
             payload.parentApplicationBundleIdentifier == nil &&
-            payload.elapsedTime == nil
+            payload.resolvedElapsedTime == nil
     }
 
     private func scheduleArtworkRetry() {
@@ -661,7 +660,7 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
             newPlaybackState.album = ""
         }
         
-        if let dur = payload.duration, dur > 0 {
+        if let dur = payload.resolvedDuration, dur > 0 {
             newPlaybackState.duration = dur
         } else if !titleHasChanged && !bundleChanged && self.playbackState.duration > 0 {
             newPlaybackState.duration = self.playbackState.duration
@@ -708,7 +707,8 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
         // Guard against stale `elapsedTime` emitted by WebKit/MediaRemote at the exact instant of Pause
         // (MediaRemote first fires `playing=false` while `playbackRate` is still `> 0` and `elapsedTime` is still
         // the old pre-pause anchor or `0`, then 10–60ms later flushes `playbackRate=0` with the real paused position).
-        if let elapsedTime = payload.elapsedTime {
+        var usedSourceElapsedTime = false
+        if let elapsedTime = payload.resolvedElapsedTime {
             let isStalePauseAnchor = !trackOrAppChanged
                 && !newPlaybackState.isPlaying
                 && (((payload.playbackRate ?? 0) > 0 && previousElapsed > 0)
@@ -717,6 +717,7 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
                 newPlaybackState.currentTime = previousElapsed
             } else {
                 newPlaybackState.currentTime = elapsedTime
+                usedSourceElapsedTime = true
             }
         } else if !titleHasChanged && !bundleChanged {
             newPlaybackState.currentTime = previousElapsed
@@ -755,9 +756,8 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
             }
         }
 
-        if payload.elapsedTime != nil,
-           let dateString = payload.timestamp,
-           let date = ISO8601DateFormatter().date(from: dateString) {
+        if usedSourceElapsedTime,
+           let date = payload.resolvedTimestampDate {
             newPlaybackState.lastUpdated = date
         } else {
             // currentTime was either synthesized for this event or has no source
@@ -813,17 +813,40 @@ struct NowPlayingPayload: Codable {
     let artist: String?
     let album: String?
     let duration: Double?
+    let durationMicros: Double?
     let elapsedTime: Double?
+    let elapsedTimeMicros: Double?
     let shuffleMode: Int?
     let repeatMode: Int?
     let artworkData: String?
     let timestamp: String?
+    let timestampEpochMicros: Double?
     let playbackRate: Double?
     let playing: Bool?
     let parentApplicationBundleIdentifier: String?
     let bundleIdentifier: String?
     let processIdentifier: Int32?
     let volume: Double?
+
+    var resolvedDuration: Double? {
+        if let micros = durationMicros { return micros / 1_000_000.0 }
+        return duration
+    }
+
+    var resolvedElapsedTime: Double? {
+        if let micros = elapsedTimeMicros { return micros / 1_000_000.0 }
+        return elapsedTime
+    }
+
+    var resolvedTimestampDate: Date? {
+        if let micros = timestampEpochMicros, micros > 0 {
+            return Date(timeIntervalSince1970: micros / 1_000_000.0)
+        }
+        if let dateString = timestamp {
+            return ISO8601DateFormatter().date(from: dateString)
+        }
+        return nil
+    }
 }
 
 actor JSONLinesPipeHandler {

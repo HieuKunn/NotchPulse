@@ -685,8 +685,9 @@ struct ContentView: View {
         let spacerWidth = mediaSpacerWidth(isDynamicIsland: isDynamicIsland, isInlineActive: isInlineExpanded)
 
         HStack(spacing: 0) {
-            Image(nsImage: musicManager.albumArt)
+            Image(nsImage: musicManager.albumArtThumbnail)
                 .resizable()
+                .interpolation(.high)
                 .scaledToFill()
                 .frame(
                     width: artSize,

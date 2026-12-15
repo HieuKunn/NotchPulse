@@ -68,8 +68,9 @@ struct AlbumArtView: View {
     private var albumArtImage: some View {
         Group {
             if musicManager.hasRealArtwork {
-                Image(nsImage: musicManager.albumArt)
+                Image(nsImage: musicManager.albumArtThumbnail)
                     .resizable()
+                    .interpolation(.high)
                     // Fill the square frame instead of fitting: non-square artwork (e.g. YouTube
                     // Music thumbnails) previously letterboxed into black bars with a white
                     // border drawn around the empty frame. Filling crops the overflow instead —

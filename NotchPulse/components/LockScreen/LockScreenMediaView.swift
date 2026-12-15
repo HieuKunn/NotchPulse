@@ -114,8 +114,9 @@ struct LockScreenMediaView: View {
     private var compactAlbumArtView: some View {
         ZStack(alignment: .bottomTrailing) {
             if musicManager.hasRealArtwork {
-                Image(nsImage: musicManager.albumArt)
+                Image(nsImage: musicManager.albumArtThumbnail)
                     .resizable()
+                    .interpolation(.high)
                     .aspectRatio(contentMode: .fill)
                     .frame(width: 54, height: 54)
             } else {
@@ -369,6 +370,7 @@ struct LockScreenMediaView: View {
                     if musicManager.hasRealArtwork {
                         Image(nsImage: musicManager.albumArt)
                             .resizable()
+                            .interpolation(.high)
                             .aspectRatio(contentMode: .fill)
                             .frame(width: albumSize, height: albumSize)
                     } else {
@@ -1067,8 +1069,8 @@ struct LockScreenMediaBackdropView: View {
             if musicManager.hasRealArtwork {
                 Color.black
                 
-                // Lấy thẳng ảnh bài hát, phóng to vừa full màn hình và làm mờ
-                Image(nsImage: musicManager.albumArt)
+                // Lấy ảnh nền 128px nhẹ cho blur tràn màn hình (tối ưu GPU/VRAM đa màn hình)
+                Image(nsImage: musicManager.albumArtBackdrop)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
                     .frame(width: geo.size.width, height: geo.size.height)
@@ -1085,7 +1087,7 @@ struct LockScreenMediaBackdropView: View {
         }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
-            .animation(.easeInOut(duration: 0.5), value: musicManager.albumArt)
+            .animation(.easeInOut(duration: 0.5), value: musicManager.albumArtBackdrop)
         }
         .ignoresSafeArea()
     }
