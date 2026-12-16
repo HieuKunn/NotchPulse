@@ -450,7 +450,7 @@ class MusicManager: ObservableObject {
             if !self.songTitle.isEmpty && self.isPlaying {
                 if emptyTitleVerificationTask == nil {
                     emptyTitleVerificationTask = Task { @MainActor [weak self] in
-                        try? await Task.sleep(for: .milliseconds(1200))
+                        try? await Task.sleep(for: .milliseconds(450))
                         guard !Task.isCancelled, let self = self else { return }
                         self.emptyTitleVerificationTask = nil
                         self.isPlaying = false
@@ -1184,15 +1184,6 @@ class MusicManager: ObservableObject {
 
     @MainActor
     private func handleActiveMediaStopped(closedSessionId: String? = nil) {
-        if closedSessionId == nil, !self.songTitle.isEmpty {
-            self.isPlaying = false
-            self.playbackRate = 0
-            withAnimation {
-                self.isPlayerIdle = true
-            }
-            return
-        }
-
         resetToIdle()
         updateIdleState(state: false)
     }
@@ -1200,9 +1191,10 @@ class MusicManager: ObservableObject {
     @MainActor
     private func handleApplicationTerminated(bundleIdentifier: String) {
         if self.bundleIdentifier == bundleIdentifier {
+            let closedId = "\(bundleIdentifier)---\(self.songTitle)---\(self.artistName)"
             self.isPlaying = false
             self.playbackRate = 0
-            handleActiveMediaStopped()
+            handleActiveMediaStopped(closedSessionId: closedId)
             Task {
                 try? await Task.sleep(for: .milliseconds(300))
                 await self.activeController?.updatePlaybackInfo()

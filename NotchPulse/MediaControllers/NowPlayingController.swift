@@ -506,8 +506,14 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
         }
     }
 
-    private func readNowPlayingInfo(paths: (script: String, framework: String)) async -> NowPlayingUpdate? {
-        await Task.detached(priority: .userInitiated) { () -> NowPlayingUpdate? in
+    private enum SnapshotResult {
+        case update(NowPlayingUpdate)
+        case empty
+        case failed
+    }
+
+    private func readNowPlayingInfo(paths: (script: String, framework: String)) async -> SnapshotResult {
+        await Task.detached(priority: .userInitiated) { () -> SnapshotResult in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
             proc.arguments = [paths.script, paths.framework, "get", "--micros"]
@@ -518,20 +524,50 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
                 try proc.run()
                 let data = outPipe.fileHandleForReading.readDataToEndOfFile()
                 proc.waitUntilExit()
-                guard proc.terminationStatus == 0, !data.isEmpty else { return nil }
+                guard proc.terminationStatus == 0 else { return .failed }
+                let trimmed = String(data: data, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                // `mediaremote-adapter.pl get` outputs literal `null` (or `{}` / empty)
+                // when Apple MediaRemote has no active media session at all.
+                if trimmed.isEmpty || trimmed == "null" || trimmed == "{}" {
+                    return .empty
+                }
                 let payload = try JSONDecoder().decode(NowPlayingPayload.self, from: data)
-                return NowPlayingUpdate(payload: payload, diff: false)
+                if Self.isEmpty(payload) {
+                    return .empty
+                }
+                return .update(NowPlayingUpdate(payload: payload, diff: false))
             } catch {
                 NSLog("NowPlayingController: Failed to fetch initial now playing info: \(error)")
-                return nil
+                return .failed
             }
         }.value
     }
 
+    private func clearPlaybackStateIfUnlocked() async {
+        guard !LockScreenWakeObserver.isSessionLocked else { return }
+        artworkRetryTask?.cancel()
+        artworkRetryTask = nil
+        await MainActor.run {
+            guard !self.playbackState.title.isEmpty
+                    || !self.playbackState.bundleIdentifier.isEmpty
+                    || self.playbackState.artwork != nil
+                    || self.playbackState.isPlaying else { return }
+            var stopped = PlaybackState(bundleIdentifier: "")
+            stopped.playbackRate = 0
+            stopped.isPlaying = false
+            self.playbackState = stopped
+        }
+    }
+
     private func fetchInitialNowPlayingInfo(paths: (script: String, framework: String)) async {
-        let update = await readNowPlayingInfo(paths: paths)
-        if let update = update {
+        switch await readNowPlayingInfo(paths: paths) {
+        case .update(let update):
             await handleAdapterUpdate(update, fromSnapshot: true)
+        case .empty:
+            await clearPlaybackStateIfUnlocked()
+        case .failed:
+            break
         }
     }
 
@@ -589,22 +625,18 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
             guard !fromSnapshot, !diff, !playbackState.title.isEmpty else { return }
             emptyStreamVerificationTask?.cancel()
             emptyStreamVerificationTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(800))
+                try? await Task.sleep(for: .milliseconds(600))
                 guard !Task.isCancelled, let self,
                       let paths = Self.getAdapterPaths() else { return }
-                guard let confirmation = await self.readNowPlayingInfo(paths: paths) else { return }
+                let confirmation = await self.readNowPlayingInfo(paths: paths)
                 guard !Task.isCancelled else { return }
-                if !Self.isEmpty(confirmation.payload) {
-                    await self.handleAdapterUpdate(confirmation, fromSnapshot: true)
-                    return
-                }
-                if !LockScreenWakeObserver.isSessionLocked {
-                    await MainActor.run {
-                        var stopped = PlaybackState(bundleIdentifier: "")
-                        stopped.playbackRate = 0
-                        stopped.isPlaying = false
-                        self.playbackState = stopped
-                    }
+                switch confirmation {
+                case .update(let update):
+                    await self.handleAdapterUpdate(update, fromSnapshot: true)
+                case .empty:
+                    await self.clearPlaybackStateIfUnlocked()
+                case .failed:
+                    break
                 }
             }
             return
