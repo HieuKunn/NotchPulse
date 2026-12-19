@@ -188,6 +188,11 @@ final class MediaKeyInterceptor {
             return Unmanaged.passUnretained(cgEvent)
         }
 
+        // Allow user to turn off NotchPulse brightness key interception (e.g. to use macOS or another display tool)
+        if (keyType == .brightnessUp || keyType == .brightnessDown) && !Defaults[.enableBrightnessKeyControl] {
+            return Unmanaged.passUnretained(cgEvent)
+        }
+
         // Never swallow or override Touch Bar / Control Strip / synthetic events,
         // and never intercept when running on a Touch Bar Mac.
         if isPassiveListenOnly || isTouchBarOrSyntheticEvent(cgEvent) {

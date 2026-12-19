@@ -737,8 +737,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             _ = ClipboardManager.shared
         }
 
-        // Pre-warm MusicManager immediately at app launch
+        // Pre-warm MusicManager & DisplayColorManager immediately at app launch
         _ = MusicManager.shared
+        _ = DisplayColorManager.shared
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: nil

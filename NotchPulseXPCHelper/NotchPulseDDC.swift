@@ -174,6 +174,14 @@ final class NotchPulseDDC {
         shared.readNormalized(vcp: .volume, displayID: displayID)
     }
 
+    static func setContrast(_ value: Float, for displayID: CGDirectDisplayID) -> Bool {
+        shared.writeNormalized(vcp: .contrast, value: value, displayID: displayID)
+    }
+
+    static func getContrast(for displayID: CGDirectDisplayID) -> Float? {
+        shared.readNormalized(vcp: .contrast, displayID: displayID)
+    }
+
     // MARK: - Internal Read / Write Dispatcher
 
     private func writeNormalized(vcp: VCP, value: Float, displayID: CGDirectDisplayID) -> Bool {

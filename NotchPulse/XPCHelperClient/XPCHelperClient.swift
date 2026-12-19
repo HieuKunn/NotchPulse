@@ -298,6 +298,39 @@ final class XPCHelperClient: NSObject {
         }
     }
 
+    // MARK: - External Display Contrast (DDC)
+
+    nonisolated func currentDisplayContrast(for displayID: UInt32) async -> Float? {
+        do {
+            let service = await MainActor.run {
+                ensureRemoteService()
+            }
+            let result: NSNumber? = try await service.withContinuation { service, continuation in
+                service.currentDisplayContrast(for: displayID) { value in
+                    continuation.resume(returning: value)
+                }
+            }
+            return result?.floatValue
+        } catch {
+            return nil
+        }
+    }
+
+    nonisolated func setDisplayContrast(_ value: Float, for displayID: UInt32) async -> Bool {
+        do {
+            let service = await MainActor.run {
+                ensureRemoteService()
+            }
+            return try await service.withContinuation { service, continuation in
+                service.setDisplayContrast(value, for: displayID) { success in
+                    continuation.resume(returning: success)
+                }
+            }
+        } catch {
+            return false
+        }
+    }
+
     // MARK: - DDC Cache Invalidation & Hardware Probe
 
     nonisolated func resetDDCCache() async -> Bool {

@@ -223,6 +223,26 @@ class NotchPulseXPCHelper: NSObject, NotchPulseXPCHelperProtocol {
         }
     }
 
+    @objc func currentDisplayContrast(for displayID: UInt32, with reply: @escaping (NSNumber?) -> Void) {
+        let did = CGDirectDisplayID(displayID)
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let contrast = NotchPulseDDC.getContrast(for: did) {
+                reply(NSNumber(value: contrast))
+                return
+            }
+            reply(nil)
+        }
+    }
+
+    @objc func setDisplayContrast(_ value: Float, for displayID: UInt32, with reply: @escaping (Bool) -> Void) {
+        let did = CGDirectDisplayID(displayID)
+        let clamped = max(0, min(1, value))
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ok = NotchPulseDDC.setContrast(clamped, for: did)
+            reply(ok)
+        }
+    }
+
     @objc func isScreenBrightnessAvailable(with reply: @escaping (Bool) -> Void) {
         isDisplayBrightnessAvailable(for: CGMainDisplayID(), with: reply)
     }
