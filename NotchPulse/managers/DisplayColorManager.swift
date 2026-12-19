@@ -95,6 +95,8 @@ struct DisplayColorProfile: Codable, Equatable {
     var redGain: Double = 1.0
     var greenGain: Double = 1.0
     var blueGain: Double = 1.0
+    /// Use Gamma LUT software brightness (auto-enabled when external monitor ignores hardware DDC writes)
+    var useSoftwareBrightness: Bool = false
 
     var isLUTNeutral: Bool {
         !antiHazeFullRange &&
@@ -191,6 +193,7 @@ final class DisplayColorManager: ObservableObject {
     @Published private(set) var profilesByKey: [String: DisplayColorProfile] = [:]
     @Published private(set) var hardwareContrastCache: [CGDirectDisplayID: Float] = [:]
     @Published private(set) var currentICCNameByDisplay: [CGDirectDisplayID: String] = [:]
+    @Published private(set) var softwareBrightnessByDisplay: [CGDirectDisplayID: Float] = [:]
 
     private let client = XPCHelperClient.shared
     private var pendingContrastWrites: [CGDirectDisplayID: Float] = [:]
@@ -262,8 +265,33 @@ final class DisplayColorManager: ObservableObject {
     }
 
     func applyPreset(_ preset: DisplayColorPreset, for displayID: CGDirectDisplayID) {
-        let newProfile = DisplayColorProfile.forPreset(preset)
+        var newProfile = DisplayColorProfile.forPreset(preset)
+        newProfile.useSoftwareBrightness = profile(for: displayID).useSoftwareBrightness
         updateProfile(newProfile, for: displayID, applyICC: true)
+    }
+
+    func setSoftwareBrightness(_ value: Float, for displayID: CGDirectDisplayID) {
+        let clamped = max(0.0, min(1.0, value))
+        // Keep a safe 12% minimum luminance floor so software dimming can never black out a screen
+        let effectiveGain: Float = 0.12 + clamped * 0.88
+        softwareBrightnessByDisplay[displayID] = effectiveGain
+        let prof = profile(for: displayID)
+        apply(profile: prof, to: displayID, updateICC: false)
+    }
+
+    func clearSoftwareBrightness(for displayID: CGDirectDisplayID) {
+        softwareBrightnessByDisplay.removeValue(forKey: displayID)
+        let prof = profile(for: displayID)
+        apply(profile: prof, to: displayID, updateICC: false)
+    }
+
+    func enableSoftwareBrightnessFallback(for displayID: CGDirectDisplayID, initialBrightness: Float) {
+        var updated = profile(for: displayID)
+        if !updated.useSoftwareBrightness {
+            updated.useSoftwareBrightness = true
+            updateProfile(updated, for: displayID, applyICC: false)
+        }
+        setSoftwareBrightness(initialBrightness, for: displayID)
     }
 
     func resetDisplay(_ displayID: CGDirectDisplayID) {
@@ -272,6 +300,7 @@ final class DisplayColorManager: ObservableObject {
             profilesByKey.removeValue(forKey: key)
         }
         persistProfiles()
+        softwareBrightnessByDisplay.removeValue(forKey: displayID)
 
         setCustomICCProfile(mode: .systemDefault, for: displayID)
         applyIdentityLUT(for: displayID)
@@ -283,6 +312,9 @@ final class DisplayColorManager: ObservableObject {
         for target in displays {
             if hasSavedProfile(for: target.id) {
                 let p = profile(for: target.id)
+                if p.useSoftwareBrightness, let savedB = BrightnessManager.savedBrightness(for: target.id) {
+                    softwareBrightnessByDisplay[target.id] = 0.12 + max(0.0, min(1.0, savedB)) * 0.88
+                }
                 apply(profile: p, to: target.id, updateICC: true)
             } else if autoMatchNewExternal && !target.isBuiltin && !target.isSidecarOrVirtual {
                 let macMatch = DisplayColorProfile.forPreset(.macMatch)
@@ -330,10 +362,18 @@ final class DisplayColorManager: ObservableObject {
             setCustomICCProfile(mode: effectiveICC, for: displayID)
         }
 
-        if !profile.isEnabled || profile.isLUTNeutral {
+        let brightnessGain = Double(softwareBrightnessByDisplay[displayID] ?? 1.0)
+        let needsColorLUT = profile.isEnabled && !profile.isLUTNeutral
+        let needsBrightnessLUT = brightnessGain < 0.999
+
+        if !needsColorLUT && !needsBrightnessLUT {
             applyIdentityLUT(for: displayID)
         } else {
-            applyColorLUT(profile: profile, to: displayID)
+            applyColorLUT(
+                profile: needsColorLUT ? profile : .neutral,
+                brightnessGain: brightnessGain,
+                to: displayID
+            )
         }
 
         refreshICCName(for: displayID)
@@ -350,7 +390,7 @@ final class DisplayColorManager: ObservableObject {
         CGSetDisplayTransferByTable(displayID, UInt32(count), table, table, table)
     }
 
-    private func applyColorLUT(profile: DisplayColorProfile, to displayID: CGDirectDisplayID) {
+    private func applyColorLUT(profile: DisplayColorProfile, brightnessGain: Double = 1.0, to displayID: CGDirectDisplayID) {
         let count = 256
         var redTable = [CGGammaValue](repeating: 0, count: count)
         var greenTable = [CGGammaValue](repeating: 0, count: count)
@@ -370,9 +410,9 @@ final class DisplayColorManager: ObservableObject {
         let tintG = tint > 0 ? (1.0 - tint * 0.14) : 1.0
         let tintB = tint < 0 ? (1.0 + tint * 0.10) : 1.0
 
-        let rGain = max(0.2, min(1.0, profile.redGain * warmR * tintR))
-        let gGain = max(0.2, min(1.0, profile.greenGain * warmG * tintG))
-        let bGain = max(0.2, min(1.0, profile.blueGain * warmB * tintB))
+        let rGain = max(0.05, min(1.0, profile.redGain * warmR * tintR * brightnessGain))
+        let gGain = max(0.05, min(1.0, profile.greenGain * warmG * tintG * brightnessGain))
+        let bGain = max(0.05, min(1.0, profile.blueGain * warmB * tintB * brightnessGain))
 
         // Anti-haze Limited-RGB (16..235) black/white expansion + user black-level crush
         let baseBlackFloor = profile.antiHazeFullRange ? (14.0 / 255.0) : 0.0

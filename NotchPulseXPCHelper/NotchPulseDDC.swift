@@ -113,6 +113,7 @@ final class NotchPulseDDC {
     }
 
     private var maxValueCache: [MaxValueKey: UInt16] = [:]
+    private var brightnessWriteVerified: [CGDirectDisplayID: Bool] = [:]
 
     #if arch(arm64)
     struct DDCTransport {
@@ -135,6 +136,7 @@ final class NotchPulseDDC {
     func invalidateCache() {
         ddcQueue.async {
             self.maxValueCache.removeAll()
+            self.brightnessWriteVerified.removeAll()
             #if arch(arm64)
             self.transportCache.removeAll()
             #endif
@@ -190,18 +192,54 @@ final class NotchPulseDDC {
         }
         let clamped = max(0.0, min(1.0, value))
         return ddcQueue.sync {
+            if vcp == .brightness, brightnessWriteVerified[displayID] == false {
+                return false
+            }
+
             let key = MaxValueKey(displayID: displayID, vcp: vcp.rawValue)
             let maxVal: UInt16
+            var preReadCurrent: UInt16?
             if let cached = maxValueCache[key], cached > 0 {
                 maxVal = cached
-            } else if let (_, discoveredMax) = readOnQueue(command: vcp.rawValue, displayID: displayID), discoveredMax > 0 {
+            } else if let (cur, discoveredMax) = readOnQueue(command: vcp.rawValue, displayID: displayID), discoveredMax > 0 {
                 maxValueCache[key] = discoveredMax
                 maxVal = discoveredMax
+                preReadCurrent = cur
             } else {
                 maxVal = 100
             }
             let vcpValue = UInt16(round(clamped * Float(maxVal)))
-            return writeOnQueue(command: vcp.rawValue, value: vcpValue, displayID: displayID)
+            let ok = writeOnQueue(command: vcp.rawValue, value: vcpValue, displayID: displayID)
+            guard ok else { return false }
+
+            // On the first brightness write for a display, verify that the monitor firmware actually
+            // accepted the value (some monitors/OSD modes ACK I2C writes with 0 but keep brightness locked).
+            if vcp == .brightness && brightnessWriteVerified[displayID] == nil {
+                let beforeVal: UInt16?
+                if let pre = preReadCurrent {
+                    beforeVal = pre
+                } else {
+                    beforeVal = nil
+                }
+                if beforeVal == nil || abs(Int(vcpValue) - Int(beforeVal!)) >= 2 {
+                    usleep(120_000)
+                    if let (afterCur, _) = readOnQueue(command: vcp.rawValue, displayID: displayID) {
+                        let movedTowardTarget = abs(Int(afterCur) - Int(vcpValue)) <= 4
+                        let changedFromBefore = (beforeVal == nil) ? movedTowardTarget : (afterCur != beforeVal)
+                        if movedTowardTarget || changedFromBefore {
+                            brightnessWriteVerified[displayID] = true
+                        } else {
+                            brightnessWriteVerified[displayID] = false
+                            return false
+                        }
+                    } else {
+                        // Monitor supports write-only DDC (no readback) — treat write as accepted
+                        brightnessWriteVerified[displayID] = true
+                    }
+                }
+            }
+
+            return true
         }
     }
 

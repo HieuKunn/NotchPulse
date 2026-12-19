@@ -554,11 +554,15 @@ final class BrightnessManager: ObservableObject {
 			return
 		}
 
-		// 2. Màn hình ngoài vật lý: chỉ ghi DDC phần cứng khi người dùng chủ động chỉnh độ sáng.
-		// Tuyệt đối không tạo lớp phủ đen (DisplayShadeManager) lên bất kỳ màn hình nào.
+		// 2. Màn hình ngoài vật lý hoặc Sidecar/ảo:
+		// Nếu màn hình dùng Software Brightness (Gamma LUT) hoặc là Sidecar/ảo -> chỉnh ngay 0ms qua DisplayColorManager.
+		// Nếu là màn hình vật lý có DDC -> ghi DDC phần cứng; nếu firmware màn hình từ chối/khoá DDC thì tự động fallback sang Gamma LUT!
 		DisplayShadeManager.shared.removeShade(for: displayID)
 		let isVirtual = isDisplaySidecarOrVirtual(displayID)
-		if !isVirtual {
+		let prefersSoftware = DisplayColorManager.shared.profile(for: displayID).useSoftwareBrightness
+		if isVirtual || prefersSoftware {
+			DisplayColorManager.shared.setSoftwareBrightness(clamped, for: displayID)
+		} else {
 			dispatchHardwareWrite(for: displayID, value: clamped)
 		}
 	}
@@ -569,7 +573,11 @@ final class BrightnessManager: ObservableObject {
 		if activeWriteTasks[displayID] == nil {
 			activeWriteTasks[displayID] = Task { [weak self] in
 				while let nextValue = self?.pendingHardwareWrites.removeValue(forKey: displayID) {
-					_ = await self?.client.setDisplayBrightness(nextValue, for: displayID)
+					let ok = await self?.client.setDisplayBrightness(nextValue, for: displayID) ?? false
+					if !ok {
+						// Monitor firmware ignored or blocked hardware DDC write -> auto-fallback to smooth Gamma LUT
+						DisplayColorManager.shared.enableSoftwareBrightnessFallback(for: displayID, initialBrightness: nextValue)
+					}
 					// If this is an external display, space writes slightly so the hardware I2C bus settles cleanly
 					try? await Task.sleep(nanoseconds: 35_000_000) // 35ms
 				}

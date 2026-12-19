@@ -152,6 +152,34 @@ struct DisplaySettingsView: View {
                         )
                     }
 
+                    // Software Brightness (Gamma LUT) toggle for external monitors that lock/ignore hardware DDC
+                    if !target.isBuiltin {
+                        Toggle(isOn: Binding(
+                            get: { profile.useSoftwareBrightness || target.isSidecarOrVirtual },
+                            set: { useSW in
+                                var updated = profile
+                                updated.useSoftwareBrightness = useSW
+                                colorManager.updateProfile(updated, for: target.id, applyICC: false)
+                                if useSW {
+                                    colorManager.setSoftwareBrightness(brightnessManager.brightness(for: target.id), for: target.id)
+                                } else {
+                                    colorManager.clearSoftwareBrightness(for: target.id)
+                                }
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(loc("Software Brightness (Gamma LUT)"))
+                                    .font(.subheadline)
+                                Text(loc("Smoothly adjusts brightness via GPU color table when the monitor or HDMI adapter blocks hardware DDC."))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .toggleStyle(.switch)
+                        .disabled(target.isSidecarOrVirtual)
+                    }
+
                     // Hardware DDC Contrast for external physical displays
                     if !target.isBuiltin && !target.isSidecarOrVirtual {
                         VStack(alignment: .leading, spacing: 6) {
