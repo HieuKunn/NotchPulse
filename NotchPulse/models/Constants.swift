@@ -368,9 +368,10 @@ extension Defaults.Keys {
     // MARK: Display Hub & Hardware DDC
     static let enableDisplayHub = Key<Bool>("enableDisplayHub", default: true)
     static let enableBrightnessKeyControl = Key<Bool>("enableBrightnessKeyControl", default: true)
-    static let autoMatchExternalDisplayColor = Key<Bool>("autoMatchExternalDisplayColor", default: true)
+    static let autoMatchExternalDisplayColor = Key<Bool>("autoMatchExternalDisplayColor", default: false)
     static let savedDisplayBrightness = Key<[String: Double]>("savedDisplayBrightness", default: [:])
     static let savedDisplayColorProfilesData = Key<Data>("savedDisplayColorProfilesData", default: Data())
+    static let referenceDisplayColorProfileData = Key<Data>("referenceDisplayColorProfileData", default: Data())
 
     // MARK: Launchpad Home
     static let enableLaunchpad = Key<Bool>("enableLaunchpad", default: true)

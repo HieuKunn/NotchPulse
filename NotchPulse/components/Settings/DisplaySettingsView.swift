@@ -55,20 +55,15 @@ struct DisplaySettingsView: View {
 
                 Toggle(isOn: $autoMatchExternalDisplayColor) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(loc("Auto-Match External Displays to Mac"))
+                        Text(loc("Auto-Apply Reference to New External Displays"))
                             .font(.body)
-                        Text(loc("Automatically apply Mac Match (Display P3 + Anti-Haze) when connecting external monitors or waking from sleep."))
+                        Text(loc("Automatically apply your saved Reference Standard (or Clean Match) when plugging in a new external monitor."))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .toggleStyle(.switch)
-                .onChange(of: autoMatchExternalDisplayColor) { _, enabled in
-                    if enabled {
-                        colorManager.reapplyAllConnectedDisplays(autoMatchNewExternal: true)
-                    }
-                }
             }
             .id("display_hub")
             .searchHighlight(highlightedId == "display_hub")
@@ -294,7 +289,7 @@ struct DisplaySettingsView: View {
                             get: { profile.blackLevel },
                             set: { v in updateCustomSlider(for: target.id, base: profile) { $0.blackLevel = v } }
                         ),
-                        range: 0.0...0.25
+                        range: 0.0...0.10
                     )
 
                     // Gamma
@@ -306,7 +301,7 @@ struct DisplaySettingsView: View {
                             get: { profile.gamma },
                             set: { v in updateCustomSlider(for: target.id, base: profile) { $0.gamma = v } }
                         ),
-                        range: 0.70...1.50
+                        range: 0.70...1.40
                     )
 
                     // Software Contrast
@@ -318,7 +313,7 @@ struct DisplaySettingsView: View {
                             get: { profile.contrast },
                             set: { v in updateCustomSlider(for: target.id, base: profile) { $0.contrast = v } }
                         ),
-                        range: 0.60...1.50
+                        range: 0.70...1.35
                     )
 
                     // Warmth (Cool <-> Warm)
@@ -382,30 +377,55 @@ struct DisplaySettingsView: View {
                         .padding(.top, 6)
                     }
 
-                    // Quick Action Buttons
-                    HStack(spacing: 10) {
-                        Button {
-                            colorManager.applyPreset(.macMatch, for: target.id)
-                        } label: {
-                            Label(loc("Match Mac"), systemImage: "sparkles")
+                    // Reference Standard Controls (Manual-first calibration workflow)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label(loc("Reference Calibration Standard"), systemImage: "scope")
+                                .font(.subheadline.weight(.medium))
+                            Spacer()
+                            if let ref = colorManager.referenceProfile {
+                                Text("\(ref.iccMode.title)")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.effectiveAccent)
+                                    .lineLimit(1)
+                            } else {
+                                Text(loc("Not Saved"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        .buttonStyle(.borderedProminent)
 
-                        Button {
-                            colorManager.applyPreset(.antiHaze, for: target.id)
-                        } label: {
-                            Label(loc("Fix Gray Haze"), systemImage: "sun.haze")
+                        Text(loc("Manually tune any display (Mac or external) until it looks right, save it as your Reference Standard, then apply it to other monitors."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 8) {
+                            Button {
+                                colorManager.saveAsReferenceStandard(from: target.id)
+                            } label: {
+                                Label(loc("Save as Reference"), systemImage: "bookmark.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+
+                            if colorManager.referenceProfile != nil {
+                                Button {
+                                    colorManager.applyReferenceStandard(to: target.id)
+                                } label: {
+                                    Label(loc("Apply Reference"), systemImage: "wand.and.stars")
+                                }
+                                .buttonStyle(.bordered)
+                            }
+
+                            Spacer()
+
+                            Button(role: .destructive) {
+                                colorManager.resetDisplay(target.id)
+                            } label: {
+                                Label(loc("Reset Display"), systemImage: "arrow.counterclockwise")
+                            }
+                            .buttonStyle(.bordered)
                         }
-                        .buttonStyle(.bordered)
-
-                        Spacer()
-
-                        Button(role: .destructive) {
-                            colorManager.resetDisplay(target.id)
-                        } label: {
-                            Label(loc("Reset"), systemImage: "arrow.counterclockwise")
-                        }
-                        .buttonStyle(.bordered)
                     }
                     .padding(.top, 4)
                 }
